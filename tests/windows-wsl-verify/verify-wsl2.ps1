@@ -9,7 +9,7 @@
   Verifies:
   1) WSL 2 distro state (non-root, WSL version 2, custom Lxss BasePath support)
   2) dsh-wsl-doctor --strict-wsl2 --profile <profile> via shared WSL Linux Node
-  3) Persistent NDJSON RPC transport over `wsl.exe --cd ~` (`shell: false`) + clean shutdown (zero orphan runner PID)
+  3) Persistent NDJSON RPC transport over `wsl.exe --cd /` (`shell: false`) + clean shutdown (zero orphan runner PID)
   4) Real WSL 2 kernel sandbox enforcement via `scripts/run-tests.mjs --suite linux-sandbox`
   5) Optional host USBIP (`usbipd`) & driver diagnostics
 
@@ -120,7 +120,7 @@ function Invoke-WslShStdin {
   [void]$argList.Add("-d")
   [void]$argList.Add($DistroName)
   [void]$argList.Add("--cd")
-  [void]$argList.Add("~")
+  [void]$argList.Add("/")
   [void]$argList.Add("-e")
   [void]$argList.Add("/bin/sh")
   [void]$argList.Add("-s")
@@ -211,7 +211,16 @@ Write-Host "Staged native ext4 runner: $($staged.runnerPath) (zero /mnt dependen
 
 # Step 2: Run dsh-wsl-doctor inside real WSL 2 kernel via shared Linux Node resolver
 Write-Host "`n[2/5] Running dsh-wsl-doctor --strict-wsl2 inside '$Distro'..."
-$wslNodeBootstrap = '[ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true; CLEAN_PATH=""; OLD_IFS="$IFS"; IFS=":"; for p in $PATH; do case "$p" in /mnt/*|"") ;; *) CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$p" ;; esac; done; IFS="$OLD_IFS"; export PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.volta/bin:/usr/local/bin:/usr/bin:/bin${CLEAN_PATH:+:$CLEAN_PATH}"; exec node "$@"'
+$wslNodeBootstrap = (@'
+case "${HOME:-}" in ""|/mnt/*) PW_HOME="$(awk -F: -v u="$(id -un)" '$1 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)"; [ -n "$PW_HOME" ] && export HOME="$PW_HOME" ;; esac
+[ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true
+CLEAN_PATH=""
+OLD_IFS="$IFS"; IFS=":"
+for p in $PATH; do case "$p" in /mnt/*|"") ;; *) CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$p" ;; esac; done
+IFS="$OLD_IFS"
+export PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.volta/bin:/usr/local/bin:/usr/bin:/bin${CLEAN_PATH:+:$CLEAN_PATH}"
+exec node "$@"
+'@) -replace "`r`n", "`n"
 $doctorShArgs = @($staged.doctorPath, "--strict-wsl2")
 if ($Profile) {
   $doctorShArgs += @("--profile", $Profile)
@@ -224,7 +233,7 @@ if ($doctorRes.ExitCode -ne 0) {
   throw "dsh-wsl-doctor reported BLOCKED verdict inside WSL 2 distro '$Distro'!"
 }
 
-# Step 3: Verify Windows -> wsl.exe --cd ~ -> native ext4 wsl-runner persistent NDJSON ping + clean shutdown (zero orphan PID)
+# Step 3: Verify Windows -> wsl.exe --cd / -> native ext4 wsl-runner persistent NDJSON ping + clean shutdown (zero orphan PID)
 Write-Host "`n[3/5] Verifying Windows -> wsl.exe -> wsl-runner RPC ping & zero-leak dispose..."
 $pingScript = @"
 import { WslTransport } from './dist/packages/dsh-plugin/src/wsl-transport.js';
@@ -251,7 +260,7 @@ $linuxRepo = ""
 $prevErrPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-  $wslPathOut = & wsl.exe -d $Distro --cd ~ -e wslpath -a ($RepoRoot.Replace('\', '/')) 2>$null
+  $wslPathOut = & wsl.exe -d $Distro --cd / -e wslpath -a ($RepoRoot.Replace('\', '/')) 2>$null
   if ($LASTEXITCODE -eq 0 -and $wslPathOut) {
     $linuxRepo = ($wslPathOut -join "`n").Trim()
   }
@@ -263,7 +272,7 @@ if ($linuxRepo) {
   $prevErrPref = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   try {
-    & wsl.exe -d $Distro --cd ~ -e test -f "$linuxRepo/scripts/run-tests.mjs" 2>$null
+    & wsl.exe -d $Distro --cd / -e test -f "$linuxRepo/scripts/run-tests.mjs" 2>$null
     $hasRunTests = ($LASTEXITCODE -eq 0)
   } finally {
     $ErrorActionPreference = $prevErrPref

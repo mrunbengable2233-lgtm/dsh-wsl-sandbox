@@ -9,7 +9,7 @@
     2. Removes `<!-- dsh-wsl-sandbox:start/begin --> ... <!-- dsh-wsl-sandbox:end -->` blocks from every
        `AGENTS.md` recorded in `install-manifest.json` (plus optional `-ProjectAgentsMdDir`), deleting
        plugin-created empty `AGENTS.md` files.
-    3. Inside WSL 2 (`--cd ~`, zero `/mnt` lock):
+    3. Inside WSL 2 (`--cd /`, zero `/mnt` lock):
        - Restores `/etc/wsl.conf` and `/etc/apt/sources.list.d/*.bak` from pristine backups (unless `-SkipRestoreConfigs`);
        - Strips `.dsh-wsl-env.sh` hooks from `~/.bashrc`, `~/.profile`, `~/.bash_profile`, `~/.zshrc`, and deletes `~/.dsh-wsl-env.sh`;
        - Sweeps `/run/user/<uid>/dsh-wsl-*`, `/dev/shm/dsh-wsl-*`, and `/tmp/dsh-wsl-*` (unlocking `0444` `empty-mask` first);
@@ -217,6 +217,13 @@ TARGET_WS="${WS_ROOT:-$HOME/workspace}"
 if [ "$DRY" = "true" ]; then
   echo "[dry-run] Remove ~/.dsh-wsl-env.sh, /tmp|/dev/shm|/run/user dsh-wsl-*, ~/.cache/dsh-wsl-sandbox, ~/.local/share/dsh-wsl-sandbox, ~/.config/dsh-wsl-sandbox, and empty $TARGET_WS"
 else
+  case "${HOME:-}" in
+    ""|/mnt/*) echo "[SECURITY] Refusing WSL uninstall when HOME is empty or under /mnt/*: ${HOME:-}" >&2; exit 2 ;;
+  esac
+  HOME_FS="$(df -PT "$HOME" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+  case "$HOME_FS" in
+    9p|drvfs|cifs|smb*) echo "[SECURITY] Refusing WSL uninstall on non-native Windows filesystem ($HOME_FS): $HOME" >&2; exit 2 ;;
+  esac
   rm -f "$HOME/.dsh-wsl-env.sh"
   for tb in "/run/user/$(id -u)" "/dev/shm" "/tmp"; do
     [ -d "$tb" ] || continue
@@ -227,10 +234,25 @@ else
     done
   done
   for pd in "$HOME/.cache/dsh-wsl-sandbox" "$HOME/.local/share/dsh-wsl-sandbox" "$HOME/.config/dsh-wsl-sandbox"; do
-    if [ -e "$pd" ]; then chmod -R u+w "$pd" 2>/dev/null || true; rm -rf "$pd"; fi
+    case "$pd" in /mnt/*) continue ;; esac
+    if [ -e "$pd" ]; then
+      PD_FS="$(df -PT "$pd" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+      case "$PD_FS" in 9p|drvfs|cifs|smb*) continue ;; esac
+      chmod -R u+w "$pd" 2>/dev/null || true
+      rm -rf "$pd"
+    fi
   done
-  if [ "$CREATED_WS" = "true" ] || [ "$TARGET_WS" = "$HOME/workspace" ]; then
-    [ -d "$TARGET_WS" ] && rmdir "$TARGET_WS" 2>/dev/null || true
+  case "$TARGET_WS" in
+    /mnt/*) TARGET_WS="" ;;
+  esac
+  if [ -n "$TARGET_WS" ] && { [ "$CREATED_WS" = "true" ] || [ "$TARGET_WS" = "$HOME/workspace" ]; }; then
+    if [ -d "$TARGET_WS" ]; then
+      WS_FS="$(df -PT "$TARGET_WS" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+      case "$WS_FS" in
+        9p|drvfs|cifs|smb*) ;;
+        *) rmdir "$TARGET_WS" 2>/dev/null || true ;;
+      esac
+    fi
   fi
 fi
 '@ -replace "`r`n", "`n"
@@ -240,7 +262,7 @@ fi
   $uninstallB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($uninstallScript))
   $uninstallBootstrap = "export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; exec 3<&0; printf %s $uninstallB64 | base64 -d | /bin/sh"
 
-  $wslArgs = @("-d", $Distro, "--cd", "~")
+  $wslArgs = @("-d", $Distro, "--cd", "/")
   if ($linuxUser -and $linuxUser -match '^[a-z_][a-z0-9_.-]{0,31}$') {
     $wslArgs += @("-u", $linuxUser)
   }

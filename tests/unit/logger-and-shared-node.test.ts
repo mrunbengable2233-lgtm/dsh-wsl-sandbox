@@ -201,9 +201,11 @@ describe('Shared Node.js Runtime & User Toolchain Sandbox PATH', () => {
       PATH: '/usr/bin',
       NODE_OPTIONS: '--inspect=9229',
       TSX_TSCONFIG_PATH: '/tmp/tsconfig.json',
-    });
+      WSLENV: 'HOME/p',
+    }, { WSLENV: undefined });
     assert.equal(childEnv.NODE_OPTIONS, undefined);
     assert.equal(childEnv.TSX_TSCONFIG_PATH, undefined);
+    assert.equal(childEnv.WSLENV, undefined);
 
     assert.equal(validateWslNodeExecutable('auto'), 'auto');
     assert.equal(validateWslNodeExecutable('/home/dev/.local/share/mise/shims/node'), '/home/dev/.local/share/mise/shims/node');
@@ -218,7 +220,7 @@ describe('Shared Node.js Runtime & User Toolchain Sandbox PATH', () => {
       leaseMs: 180_000,
       logLevel: 'info',
     });
-    assert.deepEqual(wslArgs.slice(0, 6), ['-d', 'Ubuntu-26.04', '--cd', '~', '-u', 'dev']);
+    assert.deepEqual(wslArgs.slice(0, 6), ['-d', 'Ubuntu-26.04', '--cd', '/', '-u', 'dev']);
     assert.ok(wslArgs.includes('dsh-wsl-node'));
     assert.equal(parseRunnerWireLog('[DSH_RUNNER_LOG]{"level":"info","message":"ok"}')?.message, 'ok');
   });

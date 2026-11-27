@@ -21,7 +21,7 @@ description: "受控四步式、零 Docker、零内核编译的 DSH WSL 2 沙箱
    - `dsh-wsl-sandbox` 使用宿主机 `wsl.exe` 标准流管道 + WSL 内 `AF_UNIX` UDS 白名单代理，**不依赖 `mirrored` 网络模式**；日常开发及手机/USB 硬件联调测试强烈建议保留 WSL 2 默认 **`NAT`** 模式。
 4. **严禁静默改写共享 WSL 配置 & 严禁全局 `wsl.exe --shutdown`**：
    - `/etc/wsl.conf` 与 `%USERPROFILE%\.wslconfig` 与官方 **WSL Settings** / **WSL Manager** 共享；原始备份以只读权限（`0400` / `attrib +R`）保存；仅重启单一发行版时使用 `wsl.exe --terminate <目标发行版>`，严禁使用 `--shutdown`。
-5. **原生 `ext4` 落地 & 强制非 `root`**：固定使用 `wsl.exe -d <Distro> --cd ~`，将 Runner 部署至 `$HOME/.local/share/dsh-wsl-sandbox/runner/`，禁止 `uid == 0`。
+5. **原生 `ext4` 落地 & 强制非 `root`**：固定使用 `wsl.exe -d <Distro> --cd /`（严禁在 PowerShell 中给 `--cd` 传未加引号的 `~`，防止被 `pwsh` 展开成 Windows `%USERPROFILE%`），将 Runner 部署至 `$HOME/.local/share/dsh-wsl-sandbox/runner/`，禁止 `uid == 0`。
 
 ---
 
@@ -37,9 +37,9 @@ description: "受控四步式、零 Docker、零内核编译的 DSH WSL 2 沙箱
    ```powershell
    Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss | ForEach-Object { Get-ItemProperty $_.PSPath | Select-Object DistributionName, BasePath, Version }
    ```
-2. 确认目标发行版后，发送单条带 `--cd ~` 与 `-e /bin/sh`（直接 exec，避免外层 login shell 串改引号与 `$()`）的只读探针：
+2. 确认目标发行版后，发送单条带 `--cd /` 与 `-e /bin/sh`（先 `cd` 进入 Linux `$HOME`，规避 PowerShell 未加引号 `~` 展开为 `C:\Users\...` 导致进入 `/mnt/c`，同时直接 exec 避免外层 login shell 串改引号与 `$()`）的只读探针：
    ```powershell
-   wsl.exe -d <distro> --cd ~ -e /bin/sh -c 'id; head -n 3 /etc/os-release 2>/dev/null; uname -r; uname -m; command -v bwrap prlimit socat node python3 git rg fdfind fd jq uv go cargo mise || true'
+   wsl.exe -d <distro> --cd / -e /bin/sh -c 'cd && id; pwd; head -n 3 /etc/os-release 2>/dev/null; uname -r; uname -m; command -v bwrap prlimit socat node python3 git rg fdfind fd jq uv go cargo mise || true'
    ```
 3. 与人类确认三项参数：
    - **目标 WSL 2 发行版**（复用已有或全新安装 `Ubuntu-26.04` / `Ubuntu-24.04` / `Debian` / `FedoraLinux-42` / `archlinux`）；
@@ -90,6 +90,6 @@ description: "受控四步式、零 Docker、零内核编译的 DSH WSL 2 沙箱
 
 执行闭环自检核验全项指标（`os.isWsl2`、`user.nonRoot`、`sandbox.unprivilegedUserns`、`seccompIoUringBlocked`、`seccompAfVsockBlocked`、`escapeMaskSelfTest`、`configMaskSelfTest`、`configDirPermsOk`）：
 ```powershell
-wsl.exe -d <distro> --cd ~ -e /bin/sh .local/share/dsh-wsl-sandbox/runner/run-doctor.sh --strict-wsl2 --profile <core|standard|universal> --json
+wsl.exe -d <distro> --cd / -e /bin/sh -c 'cd && exec /bin/sh .local/share/dsh-wsl-sandbox/runner/run-doctor.sh --strict-wsl2 --profile <core|standard|universal> --json'
 ```
 验证全部通过后即可正常切换使用 `wsl_bash` 等 `wsl_*` 沙箱工具；首次沙箱绑定就绪后，「受控 AI 初始化引导通道」会自动关闭并恢复常态 `L0` 安装脚本锁定。

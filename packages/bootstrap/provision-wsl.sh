@@ -543,9 +543,37 @@ uninstall_wsl_sandbox() {
   done
 
   # 4. Remove workspace caches (~/.cache/dsh-wsl-sandbox) & staged runner/toolchains (~/.local/share/dsh-wsl-sandbox)
+  case "${HOME:-}" in
+    ""|/mnt/*)
+      echo "[SECURITY] Refusing uninstall cleanup when HOME resolves to empty or /mnt/*: ${HOME:-}" >&2
+      return 1
+      ;;
+  esac
+  local home_fs=""
+  home_fs="$(df -PT "$HOME" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+  case "$home_fs" in
+    9p|drvfs|cifs|smb*)
+      echo "[SECURITY] Refusing uninstall cleanup on Windows DrvFS/9p filesystem ($home_fs): $HOME" >&2
+      return 1
+      ;;
+  esac
   local plugin_dir
   for plugin_dir in "$HOME/.cache/dsh-wsl-sandbox" "$HOME/.local/share/dsh-wsl-sandbox" "$CONFIG_ROOT"; do
+    case "$plugin_dir" in
+      /mnt/*)
+        echo "[SECURITY] Refusing to remove Windows /mnt path: $plugin_dir" >&2
+        continue
+        ;;
+    esac
     if [[ -e "$plugin_dir" ]]; then
+      local dir_fs=""
+      dir_fs="$(df -PT "$plugin_dir" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+      case "$dir_fs" in
+        9p|drvfs|cifs|smb*)
+          echo "[SECURITY] Refusing to remove non-native Windows filesystem ($dir_fs): $plugin_dir" >&2
+          continue
+          ;;
+      esac
       if [[ "$DRY_RUN" == "true" ]]; then
         echo "[dry-run] Unlock read-only files & remove directory: $plugin_dir"
       else
@@ -569,18 +597,33 @@ uninstall_wsl_sandbox() {
 
   # 5. Remove plugin-created workspace ONLY if completely empty (never delete user files!)
   local target_ws="${UNINSTALL_WORKSPACE_ROOT:-$HOME/workspace}"
-  if [[ "$CREATED_DEFAULT_WORKSPACE" == "true" || "$target_ws" == "$HOME/workspace" ]]; then
+  case "$target_ws" in
+    /mnt/*)
+      echo "[SECURITY] Refusing to rmdir Windows /mnt path: $target_ws" >&2
+      target_ws=""
+      ;;
+  esac
+  if [[ -n "$target_ws" && ( "$CREATED_DEFAULT_WORKSPACE" == "true" || "$target_ws" == "$HOME/workspace" ) ]]; then
     if [[ -d "$target_ws" ]]; then
-      if [[ -z "$(ls -A "$target_ws" 2>/dev/null)" ]]; then
-        if [[ "$DRY_RUN" == "true" ]]; then
-          echo "[dry-run] Remove empty default workspace directory: $target_ws"
-        else
-          rmdir "$target_ws" 2>/dev/null || true
-          echo "[ok] Removed empty $target_ws"
-        fi
-      else
-        echo "[keep] Preserved non-empty $target_ws (contains user files)."
-      fi
+      local ws_fs=""
+      ws_fs="$(df -PT "$target_ws" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+      case "$ws_fs" in
+        9p|drvfs|cifs|smb*)
+          echo "[SECURITY] Refusing to touch Windows DrvFS workspace ($ws_fs): $target_ws" >&2
+          ;;
+        *)
+          if [[ -z "$(ls -A "$target_ws" 2>/dev/null)" ]]; then
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "[dry-run] Remove empty default workspace directory: $target_ws"
+            else
+              rmdir "$target_ws" 2>/dev/null || true
+              echo "[ok] Removed empty $target_ws"
+            fi
+          else
+            echo "[keep] Preserved non-empty $target_ws (contains user files)."
+          fi
+          ;;
+      esac
     fi
   fi
 
