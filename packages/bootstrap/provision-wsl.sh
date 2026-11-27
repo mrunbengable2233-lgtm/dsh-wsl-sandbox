@@ -24,6 +24,7 @@ MIRROR="global"
 PROXY=""
 STEP="all"
 DRY_RUN="false"
+OFFLINE_MODE="false"
 ACTION="provision"
 CUSTOM_BACKUP_DIR=""
 OPEN_BACKUP_EXPLORER="false"
@@ -47,6 +48,7 @@ Usage: provision-wsl.sh [options]
   --proxy   <url>                     Optional HTTP/SOCKS5 upstream proxy (e.g. http://127.0.0.1:7890)
   --step    all|base|cli|node|python|go|rust|go-rust|extra
                                       Run one idempotent step or all steps (default: all)
+  --offline                           Offline mode: skip remote index refreshes and network downloads; use already-installed tools or local cache
   --upgrade-node                      Upgrade existing Node 22.x in WSL to Node 24 Active LTS (default reuses >=22)
   --backup-configs                    Snapshot original /etc/wsl.conf, /etc/fstab & mounts (read-only 0400, SHA-256 deduped)
   --backup-dir <path>                 Custom backup directory (Linux path or Windows path like D:\Backups\WSL)
@@ -68,6 +70,7 @@ while [[ $# -gt 0 ]]; do
     --mirror)  MIRROR="${2:?Missing value for --mirror}"; shift 2 ;;
     --proxy)   PROXY="${2:?Missing value for --proxy}"; shift 2 ;;
     --step)    STEP="${2:?Missing value for --step}"; shift 2 ;;
+    --offline)           OFFLINE_MODE="true"; shift ;;
     --upgrade-node)      UPGRADE_NODE="true"; shift ;;
     --backup-configs)    ACTION="backup"; shift ;;
     --backup-dir)        CUSTOM_BACKUP_DIR="${2:?Missing value for --backup-dir}"; shift 2 ;;
@@ -650,33 +653,57 @@ has_all_bins() {
   return 0
 }
 
+PKG_UPDATED="false"
+
 pkg_update() {
+  if [[ "$DRY_RUN" != "true" && "$PKG_UPDATED" == "true" ]]; then
+    return 0
+  fi
+  if [[ "$OFFLINE_MODE" == "true" ]]; then
+    if [[ "$DRY_RUN" == "true" ]]; then
+      echo "[dry-run][offline] Skip remote package index refresh; use already-installed packages or local cache."
+    else
+      echo "[offline] Skipping remote package index refresh; checking already-installed packages / local cache..."
+    fi
+    PKG_UPDATED="true"
+    return 0
+  fi
+  local upd_rc=0
   case "$PKG_MGR" in
     apt)
       run_priv env DEBIAN_FRONTEND=noninteractive \
         ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} \
         ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        apt-get update -y
+        apt-get update -y || upd_rc=$?
       ;;
     dnf)
       run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        dnf makecache -y
+        dnf makecache -y || upd_rc=$?
       ;;
     pacman)
       echo "[info] Arch pacman: skipping standalone 'pacman -Sy' (partial-upgrade hazard); using 'pacman -Syu --needed' during install."
       ;;
     zypper)
       run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        zypper --non-interactive refresh
+        zypper --non-interactive refresh || upd_rc=$?
       ;;
     apk)
       run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        apk update
+        apk update || upd_rc=$?
       ;;
     *)
       echo "[warn] Unsupported Linux package manager on '${DISTRO_PRETTY}'. Will verify whether required binaries are already present."
       ;;
   esac
+  PKG_UPDATED="true"
+  if [[ $upd_rc -ne 0 ]]; then
+    echo "[warn] Package repository refresh failed (offline or mirror unreachable, exit=$upd_rc); attempting local package cache..." >&2
+  fi
+  return 0
+}
+
+pkg_update_once() {
+  pkg_update
 }
 
 is_os_pkg_installed() {
@@ -738,48 +765,79 @@ record_manifest_entries() {
 
 pkg_install() {
   if [[ $# -eq 0 ]]; then return 0; fi
+  local missing_pkgs=()
   local newly_requested=()
   if [[ "$DRY_RUN" != "true" ]]; then
     local p
     for p in "$@"; do
       if ! is_os_pkg_installed "$p"; then
+        missing_pkgs+=("$p")
         newly_requested+=("pkg:$p")
       fi
     done
+    if [[ ${#missing_pkgs[@]} -eq 0 ]]; then
+      echo "[ok] Required OS packages already installed; skipping package manager."
+      return 0
+    fi
   fi
 
+  pkg_update
+
+  local inst_targets=("$@")
+  if [[ "$DRY_RUN" != "true" && ( "$PKG_MGR" == "apt" || "$PKG_MGR" == "dnf" ) ]]; then
+    inst_targets=("${missing_pkgs[@]}")
+  fi
+
+  local inst_rc=0
   case "$PKG_MGR" in
     apt)
-      run_priv env DEBIAN_FRONTEND=noninteractive \
-        ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} \
-        ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        apt-get install -y --no-install-recommends "$@"
+      if [[ "$OFFLINE_MODE" == "true" ]]; then
+        run_priv env DEBIAN_FRONTEND=noninteractive \
+          apt-get install -y --no-download --no-install-recommends "${inst_targets[@]}" || inst_rc=$?
+      else
+        run_priv env DEBIAN_FRONTEND=noninteractive \
+          ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} \
+          ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
+          apt-get install -y --no-install-recommends "${inst_targets[@]}" || inst_rc=$?
+      fi
       ;;
     dnf)
-      run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        dnf install -y --skip-unavailable "$@"
+      if [[ "$OFFLINE_MODE" == "true" ]]; then
+        run_priv dnf install -y --cacheonly --skip-unavailable "${inst_targets[@]}" || inst_rc=$?
+      else
+        run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
+          dnf install -y --skip-unavailable "${inst_targets[@]}" || inst_rc=$?
+      fi
       ;;
     pacman)
       run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        pacman -Syu --needed --noconfirm "$@"
+        pacman -Syu --needed --noconfirm "${inst_targets[@]}" || inst_rc=$?
       ;;
     zypper)
       run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        zypper --non-interactive install --no-recommends "$@"
+        zypper --non-interactive install --no-recommends "${inst_targets[@]}" || inst_rc=$?
       ;;
     apk)
       run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        apk add --no-cache "$@"
+        apk add --no-cache "${inst_targets[@]}" || inst_rc=$?
       ;;
     *)
       echo "[ERROR] Unsupported Linux package manager on '${DISTRO_PRETTY}'." >&2
-      exit 1
+      return 1
       ;;
   esac
+
+  if [[ $inst_rc -ne 0 ]]; then
+    if [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[OFFLINE] Missing OS packages (${missing_pkgs[*]}) could not be installed without internet/local cache." >&2
+    fi
+    return $inst_rc
+  fi
 
   if [[ ${#newly_requested[@]} -gt 0 ]]; then
     record_manifest_entries "${newly_requested[@]}"
   fi
+  return 0
 }
 
 persist_profile_and_env() {
@@ -882,7 +940,7 @@ configure_pkg_cn_mirror() {
 
 # Ensures curl, ca-certificates, tar, unzip, xz exist even when a single step (--step node/python/go/rust) runs standalone!
 ensure_step_prereqs() {
-  if [[ "$DRY_RUN" == "true" ]]; then return 0; fi
+  if [[ "$DRY_RUN" == "true" || "$OFFLINE_MODE" == "true" ]]; then return 0; fi
   local missing="false"
   for bin in curl tar unzip xz; do
     if ! command -v "$bin" >/dev/null 2>&1; then
@@ -891,7 +949,6 @@ ensure_step_prereqs() {
     fi
   done
   if [[ "$missing" == "true" ]]; then
-    pkg_update
     case "$PKG_MGR" in
       apt)    pkg_install ca-certificates curl tar unzip xz-utils gnupg ;;
       dnf)    pkg_install ca-certificates curl tar unzip xz gnupg2 ;;
@@ -994,38 +1051,49 @@ install_verified_prebuilt_node24() {
 }
 
 step_base() {
-  echo "=== [step:base][profile=${PROFILE}] Installing mandatory sandbox primitives (bwrap, prlimit, socat) on ${DISTRO_PRETTY} (${PKG_MGR}, init=${INIT_SYSTEM}) ==="
+  echo "=== [step:base][profile=${PROFILE}] Installing mandatory sandbox primitives (bwrap, prlimit, socat) on ${DISTRO_PRETTY} (${PKG_MGR}, init=${INIT_SYSTEM}, offline=${OFFLINE_MODE}) ==="
   persist_profile_and_env
-  configure_pkg_cn_mirror
+  if [[ "$OFFLINE_MODE" != "true" ]]; then
+    configure_pkg_cn_mirror
+  fi
   if [[ "$PKG_MGR" == "unknown" || "$PKG_MGR" == "nix" ]]; then
-    if has_all_bins bwrap prlimit socat bash curl tar unzip xz; then
-      echo "[step:base] Declarative/custom package manager (${PKG_MGR}), but all mandatory sandbox primitives are already installed; continuing."
+    if has_all_bins bwrap prlimit socat bash; then
+      echo "[step:base] Declarative/custom package manager (${PKG_MGR}), all mandatory sandbox primitives are already installed; continuing."
     elif [[ "$DRY_RUN" == "true" ]]; then
       echo "[dry-run] Verify NixOS / declarative packages for mandatory bubblewrap, util-linux, socat, bash, curl, tar, unzip, xz"
     else
       [[ "$IS_NIXOS" == "true" ]] && print_nixos_guidance
-      echo "[ERROR] Unsupported or declarative package manager (${PKG_MGR}) on '${DISTRO_PRETTY}' and mandatory sandbox binaries (bwrap/prlimit/socat/curl/tar/unzip/xz) are missing." >&2
+      echo "[ERROR] Unsupported or declarative package manager (${PKG_MGR}) on '${DISTRO_PRETTY}' and mandatory sandbox binaries (bwrap/prlimit/socat/bash) are missing." >&2
       exit 1
     fi
+  elif [[ "$OFFLINE_MODE" == "true" ]] && has_all_bins bwrap prlimit socat bash; then
+    echo "[step:base][offline] Mandatory sandbox binaries (bwrap, prlimit, socat, bash) already present; skipping optional uncached package installs."
   else
-    pkg_update
+    local base_rc=0
     case "$PKG_MGR" in
       apt)
-        pkg_install bubblewrap util-linux bash ca-certificates socat procps curl wget gnupg tar unzip xz-utils
+        pkg_install bubblewrap util-linux bash ca-certificates socat procps curl wget gnupg tar unzip xz-utils || base_rc=$?
         ;;
       dnf)
-        pkg_install bubblewrap util-linux bash ca-certificates socat procps-ng curl wget gnupg2 tar unzip xz
+        pkg_install bubblewrap util-linux bash ca-certificates socat procps-ng curl wget gnupg2 tar unzip xz || base_rc=$?
         ;;
       pacman)
-        pkg_install bubblewrap util-linux bash ca-certificates socat procps-ng curl wget gnupg tar unzip xz
+        pkg_install bubblewrap util-linux bash ca-certificates socat procps-ng curl wget gnupg tar unzip xz || base_rc=$?
         ;;
       zypper)
-        pkg_install bubblewrap util-linux bash ca-certificates socat procps curl wget gpg2 tar unzip xz
+        pkg_install bubblewrap util-linux bash ca-certificates socat procps curl wget gpg2 tar unzip xz || base_rc=$?
         ;;
       apk)
-        pkg_install bubblewrap util-linux bash ca-certificates socat procps curl wget gnupg tar unzip xz
+        pkg_install bubblewrap util-linux bash ca-certificates socat procps curl wget gnupg tar unzip xz || base_rc=$?
         ;;
     esac
+    if [[ $base_rc -ne 0 ]]; then
+      if [[ "$OFFLINE_MODE" == "true" ]] && has_all_bins bwrap prlimit socat bash; then
+        echo "[step:base][offline] Mandatory sandbox primitives are present; ignoring missing optional packages offline."
+      else
+        exit $base_rc
+      fi
+    fi
   fi
 
   if [[ "$INIT_SYSTEM" != "systemd" ]]; then
@@ -1080,9 +1148,9 @@ step_cli() {
       exit 1
     fi
   fi
-  pkg_update
 
   # 1. Core layer (all profiles)
+  local cli_rc=0
   case "$PKG_MGR" in
     apt)
       pkg_install \
@@ -1090,7 +1158,7 @@ step_cli() {
         openssh-client dnsutils iputils-ping netcat-openbsd inotify-tools \
         moreutils universal-ctags gawk tree file patch \
         build-essential pkg-config cmake ninja-build \
-        libssl-dev zlib1g-dev libffi-dev libsqlite3-dev
+        libssl-dev zlib1g-dev libffi-dev libsqlite3-dev || cli_rc=$?
       ;;
     dnf)
       pkg_install \
@@ -1098,14 +1166,14 @@ step_cli() {
         openssh-clients bind-utils iputils nmap-ncat inotify-tools \
         moreutils ctags gawk tree file patch \
         gcc gcc-c++ make pkgconf-pkg-config cmake ninja-build \
-        openssl-devel zlib-devel libffi-devel sqlite-devel
+        openssl-devel zlib-devel libffi-devel sqlite-devel || cli_rc=$?
       ;;
     pacman)
       pkg_install \
         git git-lfs ripgrep fd jq rsync zip unzip xz sqlite \
         openssh bind iputils openbsd-netcat inotify-tools \
         moreutils ctags gawk tree file patch \
-        base-devel pkgconf cmake ninja openssl zlib libffi
+        base-devel pkgconf cmake ninja openssl zlib libffi || cli_rc=$?
       ;;
     zypper)
       pkg_install \
@@ -1113,7 +1181,7 @@ step_cli() {
         openssh bind-utils iputils netcat-openbsd inotify-tools \
         moreutils ctags gawk tree file patch \
         gcc gcc-c++ make pkg-config cmake ninja \
-        libopenssl-devel zlib-devel libffi-devel sqlite3-devel
+        libopenssl-devel zlib-devel libffi-devel sqlite3-devel || cli_rc=$?
       ;;
     apk)
       pkg_install \
@@ -1121,9 +1189,16 @@ step_cli() {
         openssh-client bind-tools iputils netcat-openbsd inotify-tools \
         moreutils ctags gawk tree file patch \
         build-base pkgconf cmake ninja \
-        openssl-dev zlib-dev libffi-dev sqlite-dev
+        openssl-dev zlib-dev libffi-dev sqlite-dev || cli_rc=$?
       ;;
   esac
+  if [[ $cli_rc -ne 0 ]]; then
+    if [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[step:cli][offline] Skipping uncached CLI OS packages offline; re-run without --offline when online."
+      return 0
+    fi
+    exit $cli_rc
+  fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
     echo "[dry-run] Ensure \$HOME/.local/bin/fd symlink if distro ships fdfind"
@@ -1136,37 +1211,55 @@ step_cli() {
   # 2. Standard & Universal layer (C/C++ extended headers)
   if [[ "$PROFILE" == "standard" || "$PROFILE" == "universal" ]]; then
     echo "[step:cli][profile=${PROFILE}] Installing standard C/C++ build accelerators (ccache, protobuf, libpq, libxml2)..."
+    local std_cli_rc=0
     case "$PKG_MGR" in
-      apt)    pkg_install ccache protobuf-compiler libpq-dev libxml2-dev ;;
-      dnf)    pkg_install ccache protobuf-compiler libpq-devel libxml2-devel ;;
-      pacman) pkg_install ccache protobuf postgresql-libs libxml2 ;;
-      zypper) pkg_install ccache protobuf-devel postgresql-devel libxml2-devel ;;
-      apk)    pkg_install ccache protobuf libpq-dev libxml2-dev ;;
+      apt)    pkg_install ccache protobuf-compiler libpq-dev libxml2-dev || std_cli_rc=$? ;;
+      dnf)    pkg_install ccache protobuf-compiler libpq-devel libxml2-devel || std_cli_rc=$? ;;
+      pacman) pkg_install ccache protobuf postgresql-libs libxml2 || std_cli_rc=$? ;;
+      zypper) pkg_install ccache protobuf-devel postgresql-devel libxml2-devel || std_cli_rc=$? ;;
+      apk)    pkg_install ccache protobuf libpq-dev libxml2-dev || std_cli_rc=$? ;;
     esac
+    if [[ $std_cli_rc -ne 0 ]]; then
+      if [[ "$OFFLINE_MODE" == "true" ]]; then
+        echo "[step:cli][offline] Skipping uncached C/C++ optional packages offline."
+      else
+        exit $std_cli_rc
+      fi
+    fi
   fi
 
   # 3. Universal layer (prebuilt clang + bazelisk — ZERO source builds)
   if [[ "$PROFILE" == "universal" ]]; then
     echo "[step:cli][profile=universal] Installing prebuilt clang toolchain & bazelisk binary..."
+    local uni_cli_rc=0
     case "$PKG_MGR" in
-      apt)    pkg_install clang clang-format clang-tidy ;;
-      dnf)    pkg_install clang clang-tools-extra ;;
-      pacman) pkg_install clang ;;
-      zypper) pkg_install clang ;;
-      apk)    pkg_install clang clang-extra-tools ;;
+      apt)    pkg_install clang clang-format clang-tidy || uni_cli_rc=$? ;;
+      dnf)    pkg_install clang clang-tools-extra || uni_cli_rc=$? ;;
+      pacman) pkg_install clang || uni_cli_rc=$? ;;
+      zypper) pkg_install clang || uni_cli_rc=$? ;;
+      apk)    pkg_install clang clang-extra-tools || uni_cli_rc=$? ;;
     esac
+    if [[ $uni_cli_rc -ne 0 ]]; then
+      if [[ "$OFFLINE_MODE" == "true" ]]; then
+        echo "[step:cli][offline] Skipping uncached clang packages offline."
+      else
+        exit $uni_cli_rc
+      fi
+    fi
 
     local bazelisk_url="https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-${GO_ARCH}"
     if [[ "$DRY_RUN" == "true" ]]; then
       echo "[dry-run] Download prebuilt bazelisk (${bazelisk_url}) -> \$HOME/.local/bin/bazelisk (+ bazel symlink)"
-    elif ! command -v bazelisk >/dev/null 2>&1; then
+    elif command -v bazelisk >/dev/null 2>&1; then
+      echo "[step:cli] bazelisk already installed: $(command -v bazelisk)"
+    elif [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[offline] Skipping network download for bazelisk; re-run without --offline when internet is available."
+    else
       mkdir -p "$HOME/.local/bin"
       curl -fsSL "$bazelisk_url" -o "$HOME/.local/bin/bazelisk"
       chmod +x "$HOME/.local/bin/bazelisk"
       ln -sf "$HOME/.local/bin/bazelisk" "$HOME/.local/bin/bazel"
       record_manifest_entries "path:$HOME/.local/bin/bazelisk" "path:$HOME/.local/bin/bazel"
-    else
-      echo "[step:cli] bazelisk already installed: $(command -v bazelisk)"
     fi
   fi
 }
@@ -1198,6 +1291,9 @@ step_node() {
   if [[ "$need_node" == "true" ]]; then
     if [[ "$DRY_RUN" == "true" ]]; then
       echo "[dry-run] Install SHA-256 verified prebuilt Node.js 24 Active LTS into \$HOME/.local/share/dsh-wsl-sandbox/toolchains/node (zero root repo pollution)"
+    elif [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[OFFLINE] Mandatory Linux Node.js (>=20) not found inside WSL and cannot download Node 24 LTS offline." >&2
+      exit 1
     elif [[ "$PKG_MGR" == "apk" || "$IS_MUSL" == "true" ]]; then
       # Alpine/musl uses musl libc rather than glibc tarballs
       pkg_install nodejs npm
@@ -1221,6 +1317,8 @@ step_node() {
     echo "[dry-run] Ensure prebuilt mise binary (https://mise.run)"
     echo "[dry-run] Enable corepack (yarn/pnpm) and ensure global npm packages: pnpm yarn typescript eslint prettier"
     echo "[dry-run] Ensure prebuilt bun binary (https://bun.sh/install)"
+  elif [[ "$OFFLINE_MODE" == "true" ]]; then
+    echo "[offline] Node runtime is ready; skipping online downloads for mise/npm/bun tools. Re-run without --offline when internet is available."
   else
     export PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.bun/bin:$PATH"
     if ! command -v mise >/dev/null 2>&1; then
@@ -1278,6 +1376,8 @@ step_node() {
     echo "[step:node][profile=universal] Installing prebuilt Node 22 & 24 LTS via mise..."
     if [[ "$DRY_RUN" == "true" ]]; then
       echo "[dry-run] mise install node@22 node@24 && mise use -g node@24"
+    elif [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[offline] Skipping 'mise install node@22 node@24' offline."
     else
       export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
       mise install node@22 node@24
@@ -1294,6 +1394,9 @@ step_python() {
     if ! command -v python3 >/dev/null 2>&1; then
       if [[ "$DRY_RUN" == "true" ]]; then
         echo "[dry-run] Verify NixOS / declarative python3 package"
+      elif [[ "$OFFLINE_MODE" == "true" ]]; then
+        echo "[offline] python3 not found offline; skipping python step."
+        return 0
       else
         [[ "$IS_NIXOS" == "true" ]] && print_nixos_guidance
         echo "[ERROR] Unsupported or declarative package manager (${PKG_MGR}) on '${DISTRO_PRETTY}' and python3 is missing." >&2
@@ -1301,13 +1404,21 @@ step_python() {
       fi
     fi
   else
+    local py_rc=0
     case "$PKG_MGR" in
-      apt)    pkg_install python3 python3-venv python3-pip ;;
-      dnf)    pkg_install python3 python3-pip ;;
-      pacman) pkg_install python python-pip ;;
-      zypper) pkg_install python3 python3-pip ;;
-      apk)    pkg_install python3 py3-pip ;;
+      apt)    pkg_install python3 python3-venv python3-pip || py_rc=$? ;;
+      dnf)    pkg_install python3 python3-pip || py_rc=$? ;;
+      pacman) pkg_install python python-pip || py_rc=$? ;;
+      zypper) pkg_install python3 python3-pip || py_rc=$? ;;
+      apk)    pkg_install python3 py3-pip || py_rc=$? ;;
     esac
+    if [[ $py_rc -ne 0 ]]; then
+      if [[ "$OFFLINE_MODE" == "true" ]]; then
+        echo "[offline] Skipping uncached python3 OS packages offline; re-run without --offline when online."
+        return 0
+      fi
+      exit $py_rc
+    fi
   fi
 
   if [[ "$PROFILE" == "core" ]]; then
@@ -1323,7 +1434,9 @@ step_python() {
       echo "[dry-run] Ensure prebuilt Astral uv binary (https://astral.sh/uv/install.sh)"
     fi
   elif ! command -v uv >/dev/null 2>&1; then
-    if [[ "$IS_NIXOS" == "true" ]] && ! has_glibc_dynamic_loader; then
+    if [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[offline] Skipping network download for Astral uv; re-run without --offline when internet is available."
+    elif [[ "$IS_NIXOS" == "true" ]] && ! has_glibc_dynamic_loader; then
       echo "[warn] NixOS without nix-ld: cannot execute generic prebuilt uv binary; install pkgs.uv via configuration.nix."
     elif [[ "$MIRROR" == "cn" ]]; then
       python3 -m pip install --user --break-system-packages -i https://pypi.tuna.tsinghua.edu.cn/simple uv 2>/dev/null || \
@@ -1345,7 +1458,9 @@ step_python() {
     if [[ "$DRY_RUN" == "true" ]]; then
       echo "[dry-run] uv tool install ${t}"
     elif ! command -v "$t" >/dev/null 2>&1; then
-      if ! command -v uv >/dev/null 2>&1; then
+      if [[ "$OFFLINE_MODE" == "true" ]]; then
+        echo "[offline] Skipping network install for python CLI '${t}'; re-run without --offline when online."
+      elif ! command -v uv >/dev/null 2>&1; then
         echo "[warn] Skipping python CLI '${t}' because uv is unavailable on this distro."
       else
         run_cmd uv tool install "$t"
@@ -1381,7 +1496,10 @@ step_go() {
 
   local go_bin_dir="/usr/local/go/bin"
   if ! command -v go >/dev/null 2>&1; then
-    if [[ "$PKG_MGR" == "apk" || "$IS_MUSL" == "true" ]]; then
+    if [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[offline] Skipping network download for Go ${go_ver}; re-run without --offline when internet is available."
+      return 0
+    elif [[ "$PKG_MGR" == "apk" || "$IS_MUSL" == "true" ]]; then
       pkg_install go
       go_bin_dir="$(dirname "$(command -v go)")"
     elif [[ "$IS_NIXOS" == "true" ]] && ! has_glibc_dynamic_loader; then
@@ -1416,14 +1534,18 @@ step_go() {
   fi
 
   if ! command -v golangci-lint >/dev/null 2>&1; then
-    mkdir -p "$HOME/.local/bin"
-    if [[ "$MIRROR" == "cn" ]]; then
-      GOPROXY="https://goproxy.cn,direct" GOBIN="$HOME/.local/bin" "${go_bin_dir}/go" install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest 2>/dev/null || \
-        GOPROXY="https://goproxy.cn,direct" GOBIN="$HOME/.local/bin" go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
+    if [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[offline] Skipping network install for golangci-lint; re-run without --offline when internet is available."
     else
-      curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b "$HOME/.local/bin"
+      mkdir -p "$HOME/.local/bin"
+      if [[ "$MIRROR" == "cn" ]]; then
+        GOPROXY="https://goproxy.cn,direct" GOBIN="$HOME/.local/bin" "${go_bin_dir}/go" install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest 2>/dev/null || \
+          GOPROXY="https://goproxy.cn,direct" GOBIN="$HOME/.local/bin" go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
+      else
+        curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b "$HOME/.local/bin"
+      fi
+      record_manifest_entries "path:$HOME/.local/bin/golangci-lint"
     fi
-    record_manifest_entries "path:$HOME/.local/bin/golangci-lint"
   else
     echo "[step:go] golangci-lint already installed: $(golangci-lint --version | head -n 1)"
   fi
@@ -1444,7 +1566,9 @@ step_rust() {
   fi
 
   if ! command -v rustc >/dev/null 2>&1; then
-    if [[ "$PKG_MGR" == "apk" ]]; then
+    if [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[offline] Skipping network download for Rust toolchain; re-run without --offline when internet is available."
+    elif [[ "$PKG_MGR" == "apk" ]]; then
       pkg_install rust cargo
       echo "[step:rust] Installed Alpine musl Rust toolchain via apk: $(rustc --version)"
     elif [[ "$IS_NIXOS" == "true" ]] && ! has_glibc_dynamic_loader; then
@@ -1483,19 +1607,29 @@ step_extra() {
     elif [[ "$DRY_RUN" == "true" ]]; then
       echo "[dry-run] Verify NixOS / declarative packages for openjdk-21-jdk-headless maven gradle ruby php-cli composer"
       return 0
+    elif [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[offline] Skipping universal extras offline."
+      return 0
     fi
     [[ "$IS_NIXOS" == "true" ]] && print_nixos_guidance
     echo "[ERROR] Unsupported or declarative package manager (${PKG_MGR}) on '${DISTRO_PRETTY}'." >&2
     exit 1
   fi
-  pkg_update
+  local extra_rc=0
   case "$PKG_MGR" in
-    apt)    pkg_install openjdk-21-jdk-headless maven gradle ruby php-cli composer ;;
-    dnf)    pkg_install java-21-openjdk-headless maven gradle ruby php-cli composer ;;
-    pacman) pkg_install jdk21-openjdk maven gradle ruby php composer ;;
-    zypper) pkg_install java-21-openjdk-headless maven gradle ruby php8 composer ;;
-    apk)    pkg_install openjdk21-jre-headless maven gradle ruby php83 composer ;;
+    apt)    pkg_install openjdk-21-jdk-headless maven gradle ruby php-cli composer || extra_rc=$? ;;
+    dnf)    pkg_install java-21-openjdk-headless maven gradle ruby php-cli composer || extra_rc=$? ;;
+    pacman) pkg_install jdk21-openjdk maven gradle ruby php composer || extra_rc=$? ;;
+    zypper) pkg_install java-21-openjdk-headless maven gradle ruby php8 composer || extra_rc=$? ;;
+    apk)    pkg_install openjdk21-jre-headless maven gradle ruby php83 composer || extra_rc=$? ;;
   esac
+  if [[ $extra_rc -ne 0 ]]; then
+    if [[ "$OFFLINE_MODE" == "true" ]]; then
+      echo "[offline] Skipping uncached universal extra packages offline; re-run without --offline when online."
+      return 0
+    fi
+    exit $extra_rc
+  fi
 }
 
 # Bounded one-shot setup log (0600 inside 0700 logs/, keeps max 5 setup logs; skipped on --dry-run)

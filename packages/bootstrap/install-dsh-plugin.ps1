@@ -45,6 +45,7 @@ param(
   [string]$Step = "all",
   [switch]$DryRun,
   [switch]$Provision,
+  [switch]$Offline,
   [switch]$UpdateConfig,
   [switch]$NonInteractive,
   [switch]$UpsertAgentsMd,
@@ -88,6 +89,116 @@ function Set-PrivateOwnerAcl {
     Write-Warning "Could not tighten ACL on $TargetPath : $_"
   } finally {
     $ErrorActionPreference = $prevEap
+  }
+}
+
+function Format-WslWin32Arg([AllowEmptyString()][string]$Value) {
+  if ($null -eq $Value -or $Value -eq "") { return '""' }
+  if ($Value -notmatch '[\s"]') { return $Value }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bsCount = 0
+  foreach ($ch in $Value.ToCharArray()) {
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      [void]$sb.Append('\', ($bsCount * 2) + 1)
+      [void]$sb.Append('"')
+      $bsCount = 0
+    } else {
+      if ($bsCount -gt 0) {
+        [void]$sb.Append('\', $bsCount)
+        $bsCount = 0
+      }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) {
+    [void]$sb.Append('\', $bsCount * 2)
+  }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+function Invoke-WslShStdin {
+  param(
+    [Parameter(Mandatory = $true)][string]$DistroName,
+    [string]$LinuxUsername = "",
+    [Parameter(Mandatory = $true)][string]$Script,
+    [string[]]$ShArgs = @(),
+    [switch]$PassThruConsole
+  )
+  $argList = New-Object System.Collections.Generic.List[string]
+  [void]$argList.Add("-d")
+  [void]$argList.Add($DistroName)
+  [void]$argList.Add("--cd")
+  [void]$argList.Add("~")
+  if ($LinuxUsername -and $LinuxUsername.Trim() -ne "") {
+    [void]$argList.Add("-u")
+    [void]$argList.Add($LinuxUsername.Trim())
+  }
+  [void]$argList.Add("-e")
+  [void]$argList.Add("/bin/sh")
+  [void]$argList.Add("-s")
+  if ($ShArgs -and $ShArgs.Count -gt 0) {
+    [void]$argList.Add("--")
+    foreach ($sa in $ShArgs) {
+      [void]$argList.Add([string]$sa)
+    }
+  }
+
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = "wsl.exe"
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardInput = $true
+  $psi.CreateNoWindow = (-not $PassThruConsole)
+  if (-not $PassThruConsole) {
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+  }
+  if ($null -ne $psi.PSObject.Properties["ArgumentList"]) {
+    foreach ($item in $argList) { [void]$psi.ArgumentList.Add($item) }
+  } else {
+    $psi.Arguments = (($argList | ForEach-Object { Format-WslWin32Arg $_ }) -join " ")
+  }
+
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+  if (-not $proc.Start()) {
+    throw "Failed to launch wsl.exe for distro '$DistroName'."
+  }
+
+  $lfScript = ($Script -replace "`r`n", "`n") -replace "`r", ""
+  if (-not $lfScript.EndsWith("`n")) { $lfScript += "`n" }
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($lfScript)
+  try {
+    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $proc.StandardInput.BaseStream.Flush()
+    $proc.StandardInput.Close()
+  } catch {
+    # Child may exit early
+  }
+
+  if ($PassThruConsole) {
+    $proc.WaitForExit()
+    return [pscustomobject]@{
+      ExitCode = $proc.ExitCode
+      Stdout   = ""
+      Stderr   = ""
+    }
+  }
+
+  $outTask = $proc.StandardOutput.ReadToEndAsync()
+  $errTask = $proc.StandardError.ReadToEndAsync()
+  $proc.WaitForExit()
+  $stdout = ($outTask.GetAwaiter().GetResult() -replace "`0", "")
+  $stderr = ($errTask.GetAwaiter().GetResult() -replace "`0", "")
+  return [pscustomobject]@{
+    ExitCode = $proc.ExitCode
+    Stdout   = $stdout
+    Stderr   = $stderr
   }
 }
 
@@ -227,7 +338,7 @@ if ($DryRun) {
   Write-Host "[DRY-RUN] Config target       : $(Join-Path $cfgDir 'config.json') (owner-only ACL, created only after probe/provision readiness)"
   Write-Host "[DRY-RUN] Backup snapshot dir : $backupDir (read-only .wslconfig.orig & wsl.conf.<distro>.orig, SHA-256 deduplicated)"
   Write-Host "[DRY-RUN] Native ext4 stage   : `$HOME/.local/share/dsh-wsl-sandbox/runner/ (via stage-wsl-runner.mjs --cd ~)"
-  Write-Host "[DRY-RUN] Provision flag      : Provision=$([bool]$Provision), UpdateConfig=$([bool]$UpdateConfig), UpsertAgentsMd=$([bool]$UpsertAgentsMd), RestoreWslConfig=$([bool]$RestoreWslConfig)"
+  Write-Host "[DRY-RUN] Provision flag      : Provision=$([bool]$Provision), Offline=$([bool]$Offline), UpdateConfig=$([bool]$UpdateConfig), UpsertAgentsMd=$([bool]$UpsertAgentsMd), RestoreWslConfig=$([bool]$RestoreWslConfig)"
   Write-Host "[DRY-RUN] Script SHA-256 install-dsh-plugin.ps1 : $selfSha"
   Write-Host "[DRY-RUN] Script SHA-256 stage-wsl-runner.mjs   : $(Get-FileSha256Hex -FilePath $stagePath)"
   Write-Host "[DRY-RUN] Script SHA-256 provision-wsl.sh       : $(Get-FileSha256Hex -FilePath $provPath)"
@@ -494,9 +605,9 @@ if (Test-Path -LiteralPath $wslConfigHostPath) {
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-  $distroWslConf = & wsl.exe -d $Distro --cd ~ -- sh -c "if [ -f /etc/wsl.conf ]; then cat /etc/wsl.conf; else echo '__ABSENT__'; fi" 2>$null
-  if ($LASTEXITCODE -eq 0 -and $distroWslConf) {
-    $joined = ($distroWslConf -join "`n").Trim()
+  $confRes = Invoke-WslShStdin -DistroName $Distro -Script "if [ -f /etc/wsl.conf ]; then cat /etc/wsl.conf; else echo '__ABSENT__'; fi"
+  if ($confRes.ExitCode -eq 0 -and $confRes.Stdout) {
+    $joined = $confRes.Stdout.Trim()
     if ($joined -ne "__ABSENT__" -and -not (Test-Path -LiteralPath $origDistroConfBackup)) {
       Set-Content -LiteralPath $origDistroConfBackup -Value $joined -Encoding UTF8
       Set-PrivateOwnerAcl -TargetPath $origDistroConfBackup -ReadOnlyFile
@@ -518,17 +629,16 @@ if ($BackupOnly) {
   exit 0
 }
 
-# 1. Probe real non-root Linux user & $HOME inside target WSL 2 distro (using --cd ~ so Windows NTFS is NEVER locked)
-$probeArgs = @("-d", $Distro, "--cd", "~")
+# 1. Probe real non-root Linux user & $HOME inside target WSL 2 distro (using --cd ~ + -e /bin/sh -s stdin so Windows NTFS is NEVER locked and WSL 3.0.5.0 never mangles quotes)
 $hasExplicitUser = -not [string]::IsNullOrWhiteSpace($Username)
 if ($hasExplicitUser) {
   $Username = $Username.Trim()
   if ($Username -notmatch '^[a-z_][a-z0-9_.-]{0,31}$') {
     throw "Invalid Linux username: $Username"
   }
-  $probeArgs += @("-u", $Username)
 }
 $probeUserSh = @'
+cd "$HOME" 2>/dev/null || true
 u_uid="$(id -u)"; u_name="$(id -un)"; u_home="$HOME"
 if [ -z "$1" ] && [ "$u_uid" = "0" ] && [ -r /etc/passwd ]; then
   pw="$(awk -F: '$3 >= 1000 && $3 < 65534 && $1 != "nobody" && $6 ~ /^\// { print $3 "\t" $1 "\t" $6; exit }' /etc/passwd 2>/dev/null || true)"
@@ -540,11 +650,16 @@ if [ -z "$1" ] && [ "$u_uid" = "0" ] && [ -r /etc/passwd ]; then
 fi
 printf "%s\t%s\t%s\n" "$u_uid" "$u_name" "$u_home"
 '@ -replace "`r`n", "`n"
-$probeArgs += @("--", "sh", "-c", $probeUserSh, "dsh-probe", $(if ($hasExplicitUser) { $Username } else { "" }))
-$probeOut = & wsl.exe @probeArgs
-$probeLine = if ($probeOut) { (($probeOut -join "`n").Trim() -split "`r?`n" | Select-Object -Last 1).Trim() } else { "" }
-if ($LASTEXITCODE -ne 0 -or -not $probeLine) {
-  throw "Failed to probe default Linux user inside WSL 2 distro '$Distro'. Ensure the distro is initialized."
+$probeRes = Invoke-WslShStdin `
+  -DistroName $Distro `
+  -LinuxUsername $(if ($hasExplicitUser) { $Username } else { "" }) `
+  -Script $probeUserSh `
+  -ShArgs $(if ($hasExplicitUser) { @($Username) } else { @() })
+$probeOut = $probeRes.Stdout
+$probeLine = if ($probeOut) { ($probeOut.Trim() -split "`r?`n" | Select-Object -Last 1).Trim() } else { "" }
+if ($probeRes.ExitCode -ne 0 -or -not $probeLine) {
+  $probeErr = if ($probeRes.Stderr) { " stderr=$($probeRes.Stderr.Trim())" } else { "" }
+  throw "Failed to probe default Linux user inside WSL 2 distro '$Distro' (exit=$($probeRes.ExitCode)). Ensure the distro is initialized.$probeErr"
 }
 $parts = $probeLine -split "`t"
 if ($parts.Length -lt 3) {
@@ -566,15 +681,15 @@ Add-InstallLog "Probed WSL user=$linuxUser uid=$linuxUid home=$linuxHome workspa
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-  $wsCheckOut = & wsl.exe -d $Distro --cd ~ -u $linuxUser -- sh -c '[ -d "$1" ] && echo 1 || echo 0' dsh-ws-check $WorkspaceRoot 2>$null
+  $wsCheckRes = Invoke-WslShStdin -DistroName $Distro -LinuxUsername $linuxUser -Script '[ -d "$1" ] && echo 1 || echo 0' -ShArgs @($WorkspaceRoot)
 } finally {
   $ErrorActionPreference = $prevEap
 }
-$wsExistedBefore = if ($wsCheckOut) { ($wsCheckOut | Select-Object -Last 1).Trim() } else { "0" }
+$wsExistedBefore = if ($wsCheckRes -and $wsCheckRes.Stdout) { ($wsCheckRes.Stdout.Trim() -split "`r?`n" | Select-Object -Last 1).Trim() } else { "0" }
 $createdDefaultWorkspace = ($wsExistedBefore -ne "1")
-& wsl.exe -d $Distro --cd ~ -u $linuxUser -- sh -c 'mkdir -p "$1"' dsh-ws-mkdir $WorkspaceRoot | Out-Null
-if ($LASTEXITCODE -ne 0) {
-  throw "Failed creating workspace directory '$WorkspaceRoot' inside '$Distro' (exit $LASTEXITCODE)"
+$mkdirRes = Invoke-WslShStdin -DistroName $Distro -LinuxUsername $linuxUser -Script 'mkdir -p "$1"' -ShArgs @($WorkspaceRoot)
+if ($mkdirRes.ExitCode -ne 0) {
+  throw "Failed creating workspace directory '$WorkspaceRoot' inside '$Distro' (exit $($mkdirRes.ExitCode))"
 }
 
 # 2. Resolve shared Host Node (or prebuilt tar fallback), build dist/ if needed, and stage into native WSL ext4
@@ -599,11 +714,36 @@ if ($hostNode) {
     & tar.exe -cf $tmpTar -C $PluginRepoPath dist package.json packages/bootstrap/provision-wsl.sh
     if ($LASTEXITCODE -ne 0) { throw "tar.exe failed creating staging archive" }
     $tarBytes = [System.IO.File]::ReadAllBytes($tmpTar)
+    $stageFallbackSh = (@'
+set -eu
+umask 077
+cd "$HOME" 2>/dev/null || true
+TARGET="$HOME/.local/share/dsh-wsl-sandbox/runner"
+PARENT="$(dirname "$TARGET")"
+mkdir -p "$PARENT"
+chmod 700 "$PARENT" 2>/dev/null || true
+rm -rf "$TARGET"
+mkdir -p "$TARGET"
+chmod 700 "$TARGET"
+tar -xf - -C "$TARGET" <&3 3<&-
+exec 3<&-
+PROV="$TARGET/packages/bootstrap/provision-wsl.sh"
+if [ -f "$PROV" ]; then
+  tr -d '\r' < "$PROV" > "$PROV.lf" && mv "$PROV.lf" "$PROV" && chmod 700 "$PROV"
+fi
+'@) -replace "`r`n", "`n"
+    $stageB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($stageFallbackSh + "`n"))
+    $stageCmd = "export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; exec 3<&0; printf %s $stageB64 | base64 -d | /bin/sh"
+    $stageArgs = @("-d", $Distro, "--cd", "~", "-u", $linuxUser, "-e", "/bin/sh", "-c", $stageCmd, "stage-wsl")
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "wsl.exe"
-    $psi.Arguments = "-d `"$Distro`" --cd ~ -u `"$linuxUser`" -- sh -c `"umask 077 && TARGET=`\`"`$HOME/.local/share/dsh-wsl-sandbox/runner`\`" && rm -rf `\`"`$TARGET`\`" && mkdir -p `\`"`$TARGET`\`" && chmod 700 `\`"`$HOME/.local/share/dsh-wsl-sandbox`\`" `\`"`$TARGET`\`" && tar -xf - -C `\`"`$TARGET`\`" && sed -i 's/\r$//' `\`"`$TARGET/packages/bootstrap/provision-wsl.sh`\`" && chmod 700 `\`"`$TARGET/packages/bootstrap/provision-wsl.sh`\`"`""
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
+    if ($null -ne $psi.PSObject.Properties["ArgumentList"]) {
+      foreach ($sa in $stageArgs) { [void]$psi.ArgumentList.Add($sa) }
+    } else {
+      $psi.Arguments = (($stageArgs | ForEach-Object { Format-WslWin32Arg $_ }) -join " ")
+    }
     $p = [System.Diagnostics.Process]::Start($psi)
     $p.StandardInput.BaseStream.Write($tarBytes, 0, $tarBytes.Length)
     $p.StandardInput.Close()
@@ -647,12 +787,11 @@ printf "%s\n" "${MISS:-READY}"
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-  $missOut = & wsl.exe -d $Distro --cd ~ -u $linuxUser -- sh -c $wslReadinessCheck 2>$null
-  $missExit = $LASTEXITCODE
+  $missRes = Invoke-WslShStdin -DistroName $Distro -LinuxUsername $linuxUser -Script $wslReadinessCheck
 } finally {
   $ErrorActionPreference = $prevEap
 }
-$missingBins = if ($missExit -eq 0 -and $missOut) { ($missOut | Select-Object -Last 1).Trim() } else { "probe-failed" }
+$missingBins = if ($missRes.ExitCode -eq 0 -and $missRes.Stdout) { ($missRes.Stdout.Trim() -split "`r?`n" | Select-Object -Last 1).Trim() } else { "probe-failed" }
 
 $doProvision = [bool]$Provision
 if (-not $doProvision -and -not $effectiveNonInteractive) {
@@ -666,48 +805,77 @@ if (-not $doProvision -and -not $effectiveNonInteractive) {
   }
 }
 
-$wslDoctorExecSh = 'cd "$HOME" 2>/dev/null || true; [ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true; NIX_USER="${USER:-${HOME##*/}}"; CLEAN_PATH=""; OLD_IFS="$IFS"; IFS=":"; for p in $PATH; do case "$p" in /mnt/*|"") ;; *) CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$p" ;; esac; done; IFS="$OLD_IFS"; export PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/go/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.volta/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/$NIX_USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin${CLEAN_PATH:+:$CLEAN_PATH}"; exec node "$1" --strict-wsl2 --profile "$2"'
+$wslDoctorExecSh = @'
+cd "$HOME" 2>/dev/null || true
+[ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true
+NIX_USER="${USER:-${HOME##*/}}"
+CLEAN_PATH=""
+OLD_IFS="$IFS"; IFS=":"
+for p in $PATH; do
+  case "$p" in /mnt/*|"") ;; *) CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$p" ;; esac
+done
+IFS="$OLD_IFS"
+export PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/go/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.volta/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/$NIX_USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin${CLEAN_PATH:+:$CLEAN_PATH}"
+exec node "$1" --strict-wsl2 --profile "$2"
+'@ -replace "`r`n", "`n"
 
 if ($doProvision) {
-  Write-Host "[3/5] Provisioning '$Distro' with profile='$Profile', mirror='$Mirror', step='$Step'..." -ForegroundColor Cyan
-  $provArgs = @("-d", $Distro, "--cd", "~", "-u", $linuxUser, "--", "bash", $staged.provisionScriptPath, "--profile", $Profile, "--mirror", $Mirror, "--step", $Step)
+  Write-Host "[3/5] Provisioning '$Distro' with profile='$Profile', mirror='$Mirror', step='$Step', offline=$([bool]$Offline)..." -ForegroundColor Cyan
+  $provArgs = @("-d", $Distro, "--cd", "~", "-u", $linuxUser, "-e", "bash", $staged.provisionScriptPath, "--profile", $Profile, "--mirror", $Mirror, "--step", $Step)
+  if ($Offline) { $provArgs += "--offline" }
   if ($Proxy) { $provArgs += @("--proxy", $Proxy) }
   $needSudoPrompt = $false
-  if ($isInputRedirected) {
+  if ($isInputRedirected -and (-not $Offline -or $missingBins -ne "READY")) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-      & wsl.exe -d $Distro --cd ~ -u $linuxUser -- sh -c 'sudo -n true >/dev/null 2>&1' 2>$null
-      $needSudoPrompt = ($LASTEXITCODE -ne 0)
+      $sudoRes = Invoke-WslShStdin -DistroName $Distro -LinuxUsername $linuxUser -Script "sudo -n true >/dev/null 2>&1"
+      $needSudoPrompt = ($sudoRes.ExitCode -ne 0)
     } finally {
       $ErrorActionPreference = $prevEap
     }
   }
-  if ($needSudoPrompt) {
-    Write-Host "      Detected redirected non-TTY stdin and sudo password required; opening interactive WSL console window for sudo auth..." -ForegroundColor Yellow
-    $provProc = Start-Process -FilePath "wsl.exe" -ArgumentList $provArgs -Wait -PassThru
-    $provExit = $provProc.ExitCode
-  } else {
-    & wsl.exe @provArgs
-    $provExit = $LASTEXITCODE
-  }
-  if ($provExit -ne 0) {
-    Add-InstallLog "ERROR: provision-wsl.sh exited with $provExit"
-    throw "provision-wsl.sh exited with code $provExit inside '$Distro'"
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    if ($needSudoPrompt) {
+      Write-Host "      Detected redirected non-TTY stdin and sudo password required; opening interactive WSL console window for sudo auth..." -ForegroundColor Yellow
+      $provProc = Start-Process -FilePath "wsl.exe" -ArgumentList $provArgs -Wait -PassThru
+      $provExit = $provProc.ExitCode
+    } else {
+      & wsl.exe @provArgs
+      $provExit = $LASTEXITCODE
+    }
+  } finally {
+    $ErrorActionPreference = $prevEap
   }
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   try {
-    $missOutAfter = & wsl.exe -d $Distro --cd ~ -u $linuxUser -- sh -c $wslReadinessCheck 2>$null
-    $missExitAfter = $LASTEXITCODE
+    $missAfterRes = Invoke-WslShStdin -DistroName $Distro -LinuxUsername $linuxUser -Script $wslReadinessCheck
   } finally {
     $ErrorActionPreference = $prevEap
   }
-  $missingBins = if ($missExitAfter -eq 0 -and $missOutAfter) { ($missOutAfter | Select-Object -Last 1).Trim() } else { "probe-failed" }
+  $missingBins = if ($missAfterRes.ExitCode -eq 0 -and $missAfterRes.Stdout) { ($missAfterRes.Stdout.Trim() -split "`r?`n" | Select-Object -Last 1).Trim() } else { "probe-failed" }
+  if ($provExit -ne 0) {
+    Add-InstallLog "WARN/ERR: provision-wsl.sh exited with $provExit (readiness=$missingBins, offline=$([bool]$Offline))"
+    if ($missingBins -eq "READY") {
+      Write-Host "[WARN] provision-wsl.sh exited with code $provExit (offline or optional toolchain download unreachable)," -ForegroundColor Yellow
+      Write-Host "       but mandatory sandbox & Linux Node primitives (bwrap, prlimit, socat, node) are READY in '$Distro'." -ForegroundColor Yellow
+      Write-Host "       Continuing with config.json & dsh-wsl-doctor; re-run with -Provision when online to complete '$Profile' tools." -ForegroundColor Yellow
+    } else {
+      $offlineHint = if ($Offline) {
+        "Offline mode (-Offline) could not find or install mandatory Linux binaries ($missingBins) inside '$Distro'. Native ext4 runner has been staged to '$($staged.runnerPath)'. Install bubblewrap, util-linux, socat, and nodejs (>= 20) inside WSL or re-run with -Provision when online."
+      } else {
+        "provision-wsl.sh exited with code $provExit inside '$Distro' and mandatory binaries ($missingBins) remain missing. If this host is currently offline, pass -Offline (or omit -Provision once bubblewrap/util-linux/socat/nodejs are installed locally)."
+      }
+      throw $offlineHint
+    }
+  }
   Add-InstallLog "Provisioning completed for profile=$Profile step=$Step readiness=$missingBins"
 } else {
   Write-Host "[3/5] Provisioning skipped (readiness=$missingBins). Run anytime without /mnt dependency:" -ForegroundColor Yellow
-  Write-Host "      wsl.exe -d $Distro --cd ~ -u $linuxUser -- bash `"$($staged.provisionScriptPath)`" --profile $Profile --mirror $Mirror --step $Step"
+  Write-Host "      wsl.exe -d $Distro --cd ~ -u $linuxUser -e bash `"$($staged.provisionScriptPath)`" --profile $Profile --mirror $Mirror --step $Step"
 }
 
 $sandboxEnabled = ($missingBins -eq "READY")
@@ -787,10 +955,10 @@ if (-not (Test-Path -LiteralPath $cfgPath)) {
 # 5. Run dsh-wsl-doctor when ready + DSH CLI / Desktop registration & optional AGENTS.md upsert
 if ($missingBins -eq "READY") {
   Write-Host "[5/5] Running dsh-wsl-doctor --profile $Profile inside '$Distro'..." -ForegroundColor Cyan
-  & wsl.exe -d $Distro --cd ~ -u $linuxUser -- sh -c $wslDoctorExecSh dsh-doctor $staged.doctorPath $Profile
-  if ($LASTEXITCODE -ne 0) {
-    Add-InstallLog "ERROR: dsh-wsl-doctor exited with $LASTEXITCODE"
-    throw "dsh-wsl-doctor reported BLOCKED or failed inside '$Distro' (exit $LASTEXITCODE)"
+  $docRes = Invoke-WslShStdin -DistroName $Distro -LinuxUsername $linuxUser -Script $wslDoctorExecSh -ShArgs @($staged.doctorPath, $Profile) -PassThruConsole
+  if ($docRes.ExitCode -ne 0) {
+    Add-InstallLog "ERROR: dsh-wsl-doctor exited with $($docRes.ExitCode)"
+    throw "dsh-wsl-doctor reported BLOCKED or failed inside '$Distro' (exit $($docRes.ExitCode))"
   }
 }
 

@@ -315,12 +315,13 @@ function spawnBufferAsync(
   command        ,
   args                   ,
   timeoutMs        ,
+  stdinInput         ,
 )                                                     {
   return new Promise((resolve) => {
     let child;
     try {
       child = spawn(command, [...args], {
-        stdio: ['ignore', 'pipe', 'ignore'],
+        stdio: [stdinInput ? 'pipe' : 'ignore', 'pipe', 'ignore'],
         shell: false,
         windowsHide: true,
       });
@@ -343,6 +344,7 @@ function spawnBufferAsync(
     }, timeoutMs);
     timer.unref();
 
+    child.stdin?.on('error', () => {});
     child.stdout?.on('data', (chunk        ) => chunks.push(chunk));
     child.once('error', () => {
       if (settled) return;
@@ -356,6 +358,9 @@ function spawnBufferAsync(
       clearTimeout(timer);
       resolve({ status: code, stdout: Buffer.concat(chunks) });
     });
+    if (stdinInput && child.stdin) {
+      child.stdin.end(stdinInput);
+    }
   });
 }
 
@@ -490,7 +495,14 @@ export async function discoverWslDistrosAsync()                              {
   return buildDiscoveryReport(merged);
 }
 
-function buildProbeUserArgs(distro        , username         )                  {
+/**
+ * 构建带 `--cd ~` 与 `-e /bin/sh -s` 的非 root WSL 用户探针调用参数与纯 LF stdin 脚本，
+ * 不在 `wsl.exe` 命令行参数中传递任何双引号或 `$()`，彻底规避 WSL 3.0.5.0 / PowerShell 参数串改。
+ */
+export function buildProbeUserInvocation(
+  distro        ,
+  username         ,
+)                                                             {
   if (!isValidDistroName(distro)) return null;
   const trimmedUser = username?.trim();
   if (trimmedUser && !isValidLinuxUsername(trimmedUser)) return null;
@@ -514,8 +526,15 @@ function buildProbeUserArgs(distro        , username         )                  
     'if [ -r /etc/os-release ]; then . /etc/os-release 2>/dev/null; os_id="$ID"; os_name="$PRETTY_NAME"; fi',
     'printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$u_uid" "$u_name" "$u_home" "$os_id" "$os_name"',
   ].join('\n');
-  args.push('--', 'sh', '-c', probeSh, 'dsh-probe', trimmedUser ?? '');
-  return args;
+  if (trimmedUser) {
+    args.push('-e', '/bin/sh', '-s', '--', trimmedUser);
+  } else {
+    args.push('-e', '/bin/sh', '-s');
+  }
+  return {
+    args,
+    input: Buffer.from(probeSh + '\n', 'utf8'),
+  };
 }
 
 function parseProbeUserStdout(distro        , rawStdout        )                          {
@@ -536,28 +555,28 @@ function parseProbeUserStdout(distro        , rawStdout        )                
 
 /**
  * Probes the real non-root Linux UID, username, $HOME, and OS ID inside a registered WSL 2 distro.
- * Uses `--cd ~` so it never locks any Windows NTFS directory.
+ * Uses `--cd ~` so it never locks any Windows NTFS directory, and pipes the script via LF stdin.
  */
 export function probeWslDistroUser(distro        , username         )                          {
   if (process.platform !== 'win32' || isHostSpawnDisabled()) return null;
-  const args = buildProbeUserArgs(distro, username);
-  if (!args) return null;
-  const res = spawnSync('wsl.exe', args, {
-    encoding: 'utf8',
+  const inv = buildProbeUserInvocation(distro, username);
+  if (!inv) return null;
+  const res = spawnSync('wsl.exe', inv.args, {
+    input: inv.input,
     timeout: 10_000,
     windowsHide: true,
   });
   if (res.status !== 0 || !res.stdout) return null;
-  return parseProbeUserStdout(distro, res.stdout);
+  return parseProbeUserStdout(distro, decodeWslOutput(res.stdout));
 }
 
 export async function probeWslDistroUserAsync(distro        , username         )                                   {
   if (process.platform !== 'win32' || isHostSpawnDisabled()) return null;
-  const args = buildProbeUserArgs(distro, username);
-  if (!args) return null;
-  const res = await spawnBufferAsync('wsl.exe', args, 10_000);
+  const inv = buildProbeUserInvocation(distro, username);
+  if (!inv) return null;
+  const res = await spawnBufferAsync('wsl.exe', inv.args, 10_000, inv.input);
   if (res.status !== 0 || res.stdout.length === 0) return null;
-  return parseProbeUserStdout(distro, res.stdout.toString('utf8'));
+  return parseProbeUserStdout(distro, decodeWslOutput(res.stdout));
 }
 
 /**

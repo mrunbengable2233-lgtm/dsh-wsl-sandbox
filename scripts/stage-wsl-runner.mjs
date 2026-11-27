@@ -130,6 +130,70 @@ export function buildTarBuffer(entries) {
   return Buffer.concat(chunks);
 }
 
+const LAUNCH_NODE_SH = [
+  '#!/bin/sh',
+  '[ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true',
+  'NIX_USER="${USER:-${HOME##*/}}"',
+  'CLEAN_PATH=""',
+  'OLD_IFS="$IFS"; IFS=":"',
+  'for p in $PATH; do',
+  '  case "$p" in /mnt/*|"") ;; *) CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$p" ;; esac',
+  'done',
+  'IFS="$OLD_IFS"',
+  'EXTRA_PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/go/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.fnm/aliases/default/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.nix-profile/bin:/etc/profiles/per-user/$NIX_USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/dsh-toolchain/shims:/opt/dsh-toolchain/bin:/usr/local/bin:/usr/bin:/bin"',
+  'export PATH="$EXTRA_PATH${CLEAN_PATH:+:$CLEAN_PATH}"',
+  'is_valid_node() {',
+  '  c="$1"',
+  '  [ -n "$c" ] && [ -x "$c" ] || return 1',
+  '  case "$c" in /mnt/*|*.exe|*.EXE) return 1 ;; esac',
+  '  if command -v readlink >/dev/null 2>&1; then',
+  '    rp="$(readlink -f "$c" 2>/dev/null || printf "%s" "$c")"',
+  '    case "$rp" in /mnt/*|*.exe|*.EXE) return 1 ;; esac',
+  '  fi',
+  '  ver="$("$c" -v 2>/dev/null || true)"',
+  '  maj="${ver#v}"; maj="${maj%%.*}"',
+  '  case "$maj" in ""|*[!0-9]*) return 1 ;; esac',
+  '  [ "$maj" -ge 20 ]',
+  '}',
+  'NODE_BIN=""',
+  'for d in "$HOME/.dsh/runtime/bin" "$HOME/.local/share/dsh/node/bin" "$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin" "$HOME/.local/share/mise/shims" "$HOME/.local/bin" "$HOME/.nvm/current/bin" "$HOME/.local/share/fnm/aliases/default/bin" "$HOME/.fnm/aliases/default/bin" "$HOME/.volta/bin" "$HOME/.asdf/shims" "$HOME/.nix-profile/bin" "/etc/profiles/per-user/$NIX_USER/bin" "/run/current-system/sw/bin"; do',
+  '  if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
+  'done',
+  'if [ -z "$NODE_BIN" ] && [ -d "$HOME/.nvm/versions/node" ]; then',
+  '  for d in $(ls -1d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V -r 2>/dev/null || ls -1dr "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null); do',
+  '    if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
+  '  done',
+  'fi',
+  'if [ -z "$NODE_BIN" ]; then',
+  '  for d in $(ls -1d "$HOME"/.local/share/fnm/node-versions/v*/installation/bin "$HOME"/.fnm/node-versions/v*/installation/bin "$HOME"/.asdf/installs/nodejs/*/bin 2>/dev/null | sort -V -r 2>/dev/null || true); do',
+  '    if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
+  '  done',
+  'fi',
+  'if [ -z "$NODE_BIN" ]; then',
+  '  OLD_IFS="$IFS"; IFS=":"',
+  '  for d in $PATH; do',
+  '    if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
+  '  done',
+  '  IFS="$OLD_IFS"',
+  'fi',
+  'if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then',
+  '  echo "[dsh-wsl-sandbox] No Linux Node.js (>=20 / 22 / 24 LTS) found inside WSL. Run provision-wsl.sh --step node to install or link a shared Node runtime." >&2',
+  '  exit 127',
+  'fi',
+  'unset NODE_OPTIONS',
+  'exec "$NODE_BIN" "$@"',
+].join('\n') + '\n';
+
+const RUN_DOCTOR_SH = [
+  '#!/bin/sh',
+  'SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
+  'exec /bin/sh "$SCRIPT_DIR/launch-node.sh" "$SCRIPT_DIR/dist/packages/bootstrap/src/doctor.js" "$@"',
+].join('\n') + '\n';
+
+function posixSingleQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
 function collectFiles(repoRoot) {
   const entries = [];
   const walkDir = (absDir) => {
@@ -176,6 +240,17 @@ function collectFiles(repoRoot) {
   }
 
   entries.push({
+    path: 'launch-node.sh',
+    content: Buffer.from(LAUNCH_NODE_SH, 'utf8'),
+    mode: 0o755,
+  });
+  entries.push({
+    path: 'run-doctor.sh',
+    content: Buffer.from(RUN_DOCTOR_SH, 'utf8'),
+    mode: 0o755,
+  });
+
+  entries.push({
     path: '.staged-version',
     content: Buffer.from(`${pkgVersion}\n`, 'utf8'),
     mode: 0o644,
@@ -202,11 +277,11 @@ function buildStageInvocation(options) {
   const { entries, version } = collectFiles(repoRoot);
   const tarBuf = buildTarBuffer(entries);
 
-  const shCmd = [
-    'cd "$HOME" 2>/dev/null || true',
+  const stageScript = [
     'set -eu',
     'umask 077',
-    'SUBDIR="$1"',
+    'cd "$HOME" 2>/dev/null || true',
+    `SUBDIR=${posixSingleQuote(targetSubdir)}`,
     'TARGET="$HOME/$SUBDIR"',
     'PARENT="$(dirname "$TARGET")"',
     'mkdir -p "$PARENT"',
@@ -216,20 +291,27 @@ function buildStageInvocation(options) {
     'rm -rf "$TMP_DIR" "$OLD_DIR"',
     'mkdir -p "$TMP_DIR"',
     'chmod 700 "$TMP_DIR"',
-    'tar -xf - -C "$TMP_DIR"',
+    'tar -xf - -C "$TMP_DIR" <&3 3<&-',
+    'exec 3<&-',
     'PROV="$TMP_DIR/packages/bootstrap/provision-wsl.sh"',
     'if [ -f "$PROV" ]; then tr -d "\\r" < "$PROV" > "$PROV.lf" && mv "$PROV.lf" "$PROV" && chmod 700 "$PROV"; fi',
+    'for helper in launch-node.sh run-doctor.sh; do if [ -f "$TMP_DIR/$helper" ]; then chmod 755 "$TMP_DIR/$helper" 2>/dev/null || true; fi; done',
     'if [ -d "$TARGET" ]; then mv "$TARGET" "$OLD_DIR"; fi',
     'if ! mv "$TMP_DIR" "$TARGET"; then if [ -d "$OLD_DIR" ] && [ ! -e "$TARGET" ]; then mv "$OLD_DIR" "$TARGET" || true; fi; rm -rf "$TMP_DIR" || true; exit 1; fi',
     'if [ -d "$OLD_DIR" ]; then chmod -R u+w "$OLD_DIR" 2>/dev/null || true; rm -rf "$OLD_DIR"; fi',
     'printf "%s\\n" "$TARGET"',
-  ].join(' && ');
+  ].join('\n') + '\n';
+
+  const b64 = Buffer.from(stageScript, 'utf8').toString('base64');
+  const bootstrapCmd =
+    'export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; ' +
+    `exec 3<&0; printf %s ${b64} | base64 -d | /bin/sh`;
 
   const args = ['-d', distro, '--cd', '~'];
   if (username) {
     args.push('-u', username);
   }
-  args.push('--', 'sh', '-c', shCmd, 'stage-wsl', targetSubdir);
+  args.push('-e', '/bin/sh', '-c', bootstrapCmd, 'stage-wsl');
 
   return {
     distro,
@@ -255,6 +337,8 @@ function formatResult(plan, stagedRoot) {
     runnerPath: `${stagedRoot}/dist/packages/wsl-runner/src/main.js`,
     doctorPath: `${stagedRoot}/dist/packages/bootstrap/src/doctor.js`,
     provisionScriptPath: `${stagedRoot}/packages/bootstrap/provision-wsl.sh`,
+    launchNodePath: `${stagedRoot}/launch-node.sh`,
+    runDoctorPath: `${stagedRoot}/run-doctor.sh`,
     ...(plan.dryRun ? { dryRun: true, wslExecutable: plan.wslExecutable, args: plan.args } : {}),
   };
 }

@@ -196,20 +196,13 @@ async function defaultCheckStagedVersion(
   if (username && isValidLinuxUsername(username)) {
     args.push('-u', username);
   }
-  args.push(
-    '--',
-    'sh',
-    '-c',
-    'if [ -f "$1" ] && [ -f "$2/.staged-version" ]; then cat "$2/.staged-version"; fi',
-    'dsh-check-stage',
-    runnerMain,
-    runnerRoot,
-  );
+  args.push('-e', '/bin/sh', '-s', '--', runnerMain, runnerRoot);
+  const checkSh = Buffer.from('if [ -f "$1" ] && [ -f "$2/.staged-version" ]; then cat "$2/.staged-version"; fi\n', 'utf8');
   return new Promise<string | null>((resolve) => {
     let child;
     try {
       child = spawn('wsl.exe', args, {
-        stdio: ['ignore', 'pipe', 'ignore'],
+        stdio: ['pipe', 'pipe', 'ignore'],
         shell: false,
         windowsHide: true,
       });
@@ -232,6 +225,7 @@ async function defaultCheckStagedVersion(
     }, 6000);
     timer.unref();
 
+    child.stdin.on('error', () => {});
     child.stdout?.on('data', (c: Buffer) => chunks.push(c));
     child.once('error', () => {
       if (settled) return;
@@ -250,6 +244,7 @@ async function defaultCheckStagedVersion(
       const ver = Buffer.concat(chunks).toString('utf8').replace(/\r/g, '').trim();
       resolve(ver || null);
     });
+    child.stdin.end(checkSh);
   });
 }
 

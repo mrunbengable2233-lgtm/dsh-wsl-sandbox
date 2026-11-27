@@ -60,8 +60,8 @@ export function buildWslRoutingPromptSection(
       '  - **将要执行的单步命令**：<展示 -DryRun 返回的精确命令与脚本路径>',
       '  - 请回复确认后，再申请真实安装单次审批；或前往「设置 -> WSL 2 沙箱」查看完整脚本源码与 SHA-256。',
       '  ```',
-      '- **步骤 3/4（分步单次人工审批安装）**：仅当人类确认卡片且 `-DryRun` 已通过后，才可发起真实安装（`install-dsh-plugin.ps1 -NonInteractive -Distro <Distro> -Profile <Profile> -Mirror <global|cn> -Provision` 或分步 `--step`）。严禁拼接 `;` / `|` / `&&` / `$()`，严禁使用 `wsl --shutdown` 或卸载脚本。',
-      '- **步骤 4/4（`dsh-wsl-doctor` 闭环验证）**：安装完成后以 `dsh-wsl-doctor --strict-wsl2 --profile <Profile> --json` 验收，首次 `wsl_bash` 绑定就绪后引导通道将自动关闭。',
+      '- **步骤 3/4（分步单次人工审批安装）**：仅当人类确认卡片且 `-DryRun` 已通过后，才可发起真实安装（`install-dsh-plugin.ps1 -NonInteractive -Distro <Distro> -Profile <Profile> -Mirror <global|cn> -Provision`，无网/离线环境追加 `-Offline`）。严禁拼接 `;` / `|` / `&&` / `$()`，严禁使用 `wsl --shutdown` 或卸载脚本。',
+      '- **步骤 4/4（`dsh-wsl-doctor` 闭环验证）**：安装完成后执行 `wsl.exe -d <Distro> --cd ~ -e /bin/sh .local/share/dsh-wsl-sandbox/runner/run-doctor.sh --strict-wsl2 --profile <Profile> --json` 验收，首次 `wsl_bash` 绑定就绪后引导通道将自动关闭。',
     );
   }
 
