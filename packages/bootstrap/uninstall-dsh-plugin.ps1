@@ -192,8 +192,9 @@ if ($Distro) {
   $inlineFallbackSh = @'
 PROV="$HOME/.local/share/dsh-wsl-sandbox/runner/packages/bootstrap/provision-wsl.sh"
 if [ -f "$PROV" ]; then
-  exec bash "$PROV" "$@"
+  exec bash "$PROV" "$@" <&3 3<&-
 fi
+exec 3<&-
 DRY="false"
 WS_ROOT=""
 CREATED_WS="false"
@@ -234,12 +235,16 @@ else
 fi
 '@ -replace "`r`n", "`n"
 
+  $quotedFlags = ($wslFlags | ForEach-Object { "'" + ([string]$_ -replace "'", "'\''") + "'" }) -join " "
+  $uninstallScript = "set -- $quotedFlags`n$inlineFallbackSh`n"
+  $uninstallB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($uninstallScript))
+  $uninstallBootstrap = "export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; exec 3<&0; printf %s $uninstallB64 | base64 -d | /bin/sh"
+
   $wslArgs = @("-d", $Distro, "--cd", "~")
   if ($linuxUser -and $linuxUser -match '^[a-z_][a-z0-9_.-]{0,31}$') {
     $wslArgs += @("-u", $linuxUser)
   }
-  $wslArgs += @("--", "sh", "-c", $inlineFallbackSh, "dsh-uninstall")
-  $wslArgs += $wslFlags
+  $wslArgs += @("-e", "/bin/sh", "-c", $uninstallBootstrap, "dsh-uninstall")
 
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = "Continue"

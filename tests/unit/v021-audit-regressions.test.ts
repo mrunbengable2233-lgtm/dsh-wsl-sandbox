@@ -7,6 +7,7 @@ import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import {
   buildDefaultSandboxPath,
+  buildWslNodeSpawnArgs,
   disposeSystemPwshParser,
   evaluatePwshCommand,
   type ProbeResponse,
@@ -34,6 +35,7 @@ import { evaluateBootstrapCommandGate } from '../../packages/dsh-plugin/src/pwsh
 import { createWslSandboxTools, WslSandboxSessionManager } from '../../packages/dsh-plugin/src/tools.ts';
 import { registerWslSandboxWebApi } from '../../packages/dsh-plugin/src/web-api.ts';
 import {
+  buildProbeUserInvocation,
   discoverWslDistros,
   discoverWslDistrosAsync,
   mergeWslDistrosWithLxss,
@@ -1231,5 +1233,109 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
     } finally {
       fs.rmSync(tmpBlank, { recursive: true, force: true });
     }
+  });
+
+  it('keeps all wsl.exe spawners quote-free with -e /bin/sh, handles WSL 3.0.5.0 versions, and supports -Offline bootstrap', () => {
+    const assertCleanWslArgs = (args: readonly string[], label: string): void => {
+      assert.ok(args.includes('-e'), `${label} must use -e direct exec instead of -- login shell`);
+      assert.equal(args.includes('--'), false, `${label} must not pass '--' login shell separator before shell script`);
+      for (const a of args) {
+        assert.equal(
+          /["'$()\r\n]/.test(a),
+          false,
+          `${label} arg must not contain quotes, $, subshells, or newlines for WSL 3.0.5.0 safety: ${a}`,
+        );
+      }
+    };
+
+    const nodeArgs = buildWslNodeSpawnArgs({
+      distro: 'Debian',
+      username: 'ss',
+      scriptPath: '/home/ss/.local/share/dsh-wsl-sandbox/runner/dist/packages/wsl-runner/src/main.js',
+      leaseMs: 180_000,
+      logLevel: 'info',
+    });
+    assertCleanWslArgs(nodeArgs, 'buildWslNodeSpawnArgs');
+    assert.ok(nodeArgs.includes('exec 3<&0') || nodeArgs.some((a) => a.includes('exec 3<&0')));
+
+    const stagePlan = stageRunnerIntoWsl({
+      distro: 'Debian',
+      username: 'ss',
+      repoRoot: REPO_ROOT,
+      dryRun: true,
+    });
+    assertCleanWslArgs(stagePlan.args ?? [], 'stageRunnerIntoWsl');
+    assert.match(String(stagePlan.runDoctorPath), /\/run-doctor\.sh$/);
+    assert.match(String(stagePlan.launchNodePath), /\/launch-node\.sh$/);
+
+    const probeWithUser = buildProbeUserInvocation('Debian', 'ss');
+    assert.ok(probeWithUser);
+    const eIdxWithUser = probeWithUser.args.indexOf('-e');
+    assert.notEqual(eIdxWithUser, -1);
+    assert.equal(probeWithUser.args[eIdxWithUser + 1], '/bin/sh');
+    assert.equal(probeWithUser.args[eIdxWithUser + 2], '-s');
+    assert.equal(probeWithUser.input.includes(0x0d), false, 'probe stdin script must be pure LF');
+
+    const probeNoUser = buildProbeUserInvocation('Debian');
+    assert.ok(probeNoUser);
+    assert.equal(probeNoUser.args.includes('--'), false);
+    assert.ok(probeNoUser.args.includes('-e'));
+    assert.equal(probeNoUser.input.includes(0x0d), false);
+
+    // WSL 3.0.5.0 version parsing (English & Simplified Chinese)
+    const v3En = parseWslVersionOutput('WSL version: 3.0.5.0\r\nKernel version: 6.6.87.2-1\r\n', 0);
+    assert.equal(v3En.wslVersion, '3.0.5.0');
+    assert.equal(v3En.isBelow24, false);
+    assert.equal(v3En.isBelow244, false);
+    assert.equal(v3En.isLegacyInboxWsl, false);
+    assert.equal(v3En.warnings.length, 0);
+
+    const v3Zh = parseWslVersionOutput('WSL 版本： 3.0.5.0\n内核版本： 6.6.87.2-1\n', 0);
+    assert.equal(v3Zh.wslVersion, '3.0.5.0');
+    assert.equal(v3Zh.isBelow24, false);
+    assert.equal(v3Zh.isBelow244, false);
+
+    // Static check that .ps1 files never use `wsl.exe ... -- sh -c` or `"--", "sh", "-c"`
+    for (const rel of [
+      'packages/bootstrap/install-dsh-plugin.ps1',
+      'packages/bootstrap/uninstall-dsh-plugin.ps1',
+      'tests/windows-wsl-verify/verify-wsl2.ps1',
+    ]) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      assert.equal(/--\s*(?:sh|bash)\s+-c/i.test(content), false, `${rel} must not contain '-- sh -c' or '-- bash -c'`);
+      assert.equal(/"--"\s*,\s*"(?:sh|bash)"\s*,\s*"-c"/i.test(content), false, `${rel} must not contain '"--", "sh", "-c"'`);
+    }
+
+    const installPs1 = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'bootstrap', 'install-dsh-plugin.ps1'), 'utf8');
+    assert.match(installPs1, /\[switch\]\$Offline/);
+    assert.match(installPs1, /function Invoke-WslShStdin/);
+
+    const provSh = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'bootstrap', 'provision-wsl.sh'), 'utf8');
+    assert.match(provSh, /--offline\)/);
+    assert.match(provSh, /--no-download/);
+
+    // Controlled AI Bootstrap Gate permits -Offline install & -e /bin/sh run-doctor.sh after preview
+    const previewedState = {
+      active: true,
+      phase: '2-previewed' as const,
+      previewedDryRun: true,
+      remainingMs: 600_000,
+      targetDistro: 'Debian',
+    };
+    const offlineInstallCmd =
+      '.\\packages\\bootstrap\\install-dsh-plugin.ps1 -NonInteractive -Distro Debian -Profile standard -Mirror cn -Provision -Offline';
+    const offlineEval = evaluateBootstrapCommandGate(
+      offlineInstallCmd,
+      evaluatePwshCommand(offlineInstallCmd),
+      previewedState,
+    );
+    assert.equal(offlineEval.verdict.decision, 'ask');
+    assert.equal(offlineEval.bootstrapAction, 'install');
+
+    const doctorCmd =
+      'wsl.exe -d Debian --cd ~ -e /bin/sh .local/share/dsh-wsl-sandbox/runner/run-doctor.sh --strict-wsl2 --profile standard --json';
+    const docEval = evaluateBootstrapCommandGate(doctorCmd, evaluatePwshCommand(doctorCmd), previewedState);
+    assert.equal(docEval.verdict.decision, 'ask');
+    assert.equal(docEval.bootstrapAction, 'probe');
   });
 });

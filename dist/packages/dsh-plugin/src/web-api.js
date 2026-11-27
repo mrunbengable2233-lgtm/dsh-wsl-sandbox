@@ -363,6 +363,7 @@ export function registerWslSandboxWebApi(ctx                  , deps            
     const qDistro = targetDistro.includes(' ') ? `"${targetDistro}"` : targetDistro;
     const dryRunCommand = `.\\packages\\bootstrap\\install-dsh-plugin.ps1 -NonInteractive -Distro ${qDistro} -Profile ${profile} -Mirror ${mirror} -Provision -DryRun`;
     const installCommand = `.\\packages\\bootstrap\\install-dsh-plugin.ps1 -NonInteractive -Distro ${qDistro} -Profile ${profile} -Mirror ${mirror} -Provision`;
+    const offlineInstallCommand = `.\\packages\\bootstrap\\install-dsh-plugin.ps1 -NonInteractive -Distro ${qDistro} -Profile ${profile} -Mirror ${mirror} -Provision -Offline`;
     const recommendedSessionPrompt = [
       `请按照 dsh-wsl-env-setup 四步安全协议协助完成目标 WSL 2 发行版「${targetDistro}」的环境初始化：`,
       '1. 先只读探测并向我确认目标发行版、环境档位（core/standard/universal）与国内镜像源；',
@@ -379,6 +380,7 @@ export function registerWslSandboxWebApi(ctx                  , deps            
       mirror,
       dryRunCommand,
       installCommand,
+      offlineInstallCommand,
       recommendedSessionPrompt,
       networkingNote:
         '常规测试与手机/USB 硬件联调推荐保持 WSL 2 默认 NAT 网络模式（无需强制改为 mirrored）；如仅需 WSL 内通过 127.0.0.1 直连宿主机代理且运行在 Win11 22H2+ / WSL >= 2.4，才按需切换 mirrored。',

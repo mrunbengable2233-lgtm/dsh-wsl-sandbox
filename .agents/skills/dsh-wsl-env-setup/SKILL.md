@@ -37,9 +37,9 @@ description: "受控四步式、零 Docker、零内核编译的 DSH WSL 2 沙箱
    ```powershell
    Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss | ForEach-Object { Get-ItemProperty $_.PSPath | Select-Object DistributionName, BasePath, Version }
    ```
-2. 确认目标发行版后，发送单条带 `--cd ~` 的只读探针：
+2. 确认目标发行版后，发送单条带 `--cd ~` 与 `-e /bin/sh`（直接 exec，避免外层 login shell 串改引号与 `$()`）的只读探针：
    ```powershell
-   wsl.exe -d <distro> --cd ~ -- sh -c 'id; head -n 3 /etc/os-release 2>/dev/null; uname -r; uname -m; command -v bwrap prlimit socat node python3 git rg fdfind fd jq uv go cargo mise || true'
+   wsl.exe -d <distro> --cd ~ -e /bin/sh -c 'id; head -n 3 /etc/os-release 2>/dev/null; uname -r; uname -m; command -v bwrap prlimit socat node python3 git rg fdfind fd jq uv go cargo mise || true'
    ```
 3. 与人类确认三项参数：
    - **目标 WSL 2 发行版**（复用已有或全新安装 `Ubuntu-26.04` / `Ubuntu-24.04` / `Debian` / `FedoraLinux-42` / `archlinux`）；
@@ -76,6 +76,11 @@ description: "受控四步式、零 Docker、零内核编译的 DSH WSL 2 沙箱
 .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision
 ```
 
+如当前宿主机处于**无网/离线环境**，可追加 `-Offline`（跳过远程软件源刷新与在线工具下载；若发行版内已具备 `bwrap`、`socat`、`node` 即可直接离线完成原生 `ext4` 部署、`config.json` 落盘与 `dsh-wsl-doctor` 自检）：
+```powershell
+.\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -Offline
+```
+
 如仅需在 WSL 内分步重跑单一工具链步骤，可使用单条命令配 `--step`（支持 `base|cli|node|python|go|rust|go-rust|extra`）：
 ```powershell
 .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -Step <step>
@@ -85,6 +90,6 @@ description: "受控四步式、零 Docker、零内核编译的 DSH WSL 2 沙箱
 
 执行闭环自检核验全项指标（`os.isWsl2`、`user.nonRoot`、`sandbox.unprivilegedUserns`、`seccompIoUringBlocked`、`seccompAfVsockBlocked`、`escapeMaskSelfTest`、`configMaskSelfTest`、`configDirPermsOk`）：
 ```powershell
-wsl.exe -d <distro> --cd ~ -- node ~/.local/share/dsh-wsl-sandbox/runner/dist/packages/bootstrap/src/doctor.js --strict-wsl2 --profile <core|standard|universal> --json
+wsl.exe -d <distro> --cd ~ -e /bin/sh .local/share/dsh-wsl-sandbox/runner/run-doctor.sh --strict-wsl2 --profile <core|standard|universal> --json
 ```
 验证全部通过后即可正常切换使用 `wsl_bash` 等 `wsl_*` 沙箱工具；首次沙箱绑定就绪后，「受控 AI 初始化引导通道」会自动关闭并恢复常态 `L0` 安装脚本锁定。

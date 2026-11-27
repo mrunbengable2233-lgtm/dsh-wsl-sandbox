@@ -295,7 +295,7 @@ function detectWsl2(kernel        )          {
   } catch {
     // ignore
   }
-  return Boolean(process.env.WSL_DISTRO_NAME && fs.existsSync('/run/WSL'));
+  return fs.existsSync('/run/WSL') || fs.existsSync('/dev/dxg');
 }
 
 function detectDrvfsAutomount()          {

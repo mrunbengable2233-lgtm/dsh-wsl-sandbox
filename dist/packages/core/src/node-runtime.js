@@ -259,8 +259,14 @@ export const WSL_SHARED_NODE_EXEC_SH = [
   'exec "$NODE_BIN" "$TARGET_SCRIPT" "$@"',
 ].join('; ');
 
+function posixSingleQuote(value        )         {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 /**
  * Builds the `wsl.exe` argument vector to invoke a JS entrypoint inside WSL using the shared Linux Node runtime.
+ * Uses `-e /bin/sh -c` with a quote-free, `$`-free Base64 bootstrap while preserving JSON-RPC `stdin` via fd 3 (`exec 3<&0` / `<&3 3<&-`),
+ * completely immune to WSL 3.0.5.0 / PowerShell argument re-quoting and outer login-shell stripping.
  */
 export function buildWslNodeSpawnArgs(options   
                           
@@ -282,25 +288,23 @@ export function buildWslNodeSpawnArgs(options
   if (options.username) {
     args.push('-u', options.username);
   }
-  const envPrefix           = [];
+
+  const scriptLines           = [];
   if (options.leaseMs !== undefined && options.leaseMs > 0) {
-    envPrefix.push(`DSH_WSL_RUNNER_LEASE_MS=${String(Math.floor(options.leaseMs))}`);
+    scriptLines.push(`export DSH_WSL_RUNNER_LEASE_MS=${posixSingleQuote(String(Math.floor(options.leaseMs)))}`);
   }
   if (options.logLevel && /^[a-z]+$/.test(options.logLevel)) {
-    envPrefix.push(`DSH_WSL_LOG_LEVEL=${options.logLevel}`);
+    scriptLines.push(`export DSH_WSL_LOG_LEVEL=${posixSingleQuote(options.logLevel)}`);
   }
-  args.push('--');
-  if (envPrefix.length > 0) {
-    args.push('env', ...envPrefix);
-  }
-  args.push(
-    'sh',
-    '-c',
-    WSL_SHARED_NODE_EXEC_SH,
-    'dsh-wsl-node',
-    nodeSpec,
-    options.scriptPath,
-    ...(options.scriptArgs ?? []),
-  );
+  const positionalArgs = [nodeSpec, options.scriptPath, ...(options.scriptArgs ?? [])].map(posixSingleQuote).join(' ');
+  scriptLines.push(`set -- ${positionalArgs}`);
+  scriptLines.push(`${WSL_SHARED_NODE_EXEC_SH} <&3 3<&-`);
+
+  const b64 = Buffer.from(scriptLines.join('\n') + '\n', 'utf8').toString('base64');
+  const bootstrapCmd =
+    'export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; ' +
+    `exec 3<&0; printf %s ${b64} | base64 -d | /bin/sh`;
+
+  args.push('-e', '/bin/sh', '-c', bootstrapCmd, 'dsh-wsl-node');
   return args;
 }

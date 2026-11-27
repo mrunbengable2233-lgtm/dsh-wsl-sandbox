@@ -81,6 +81,96 @@ function Invoke-SharedHostNode {
   }
 }
 
+function Format-WslWin32Arg([AllowEmptyString()][string]$Value) {
+  if ($null -eq $Value -or $Value -eq "") { return '""' }
+  if ($Value -notmatch '[\s"]') { return $Value }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bsCount = 0
+  foreach ($ch in $Value.ToCharArray()) {
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      [void]$sb.Append('\', ($bsCount * 2) + 1)
+      [void]$sb.Append('"')
+      $bsCount = 0
+    } else {
+      if ($bsCount -gt 0) {
+        [void]$sb.Append('\', $bsCount)
+        $bsCount = 0
+      }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) {
+    [void]$sb.Append('\', $bsCount * 2)
+  }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+function Invoke-WslShStdin {
+  param(
+    [Parameter(Mandatory = $true)][string]$DistroName,
+    [Parameter(Mandatory = $true)][string]$Script,
+    [string[]]$ShArgs = @(),
+    [switch]$PassThruConsole
+  )
+  $argList = New-Object System.Collections.Generic.List[string]
+  [void]$argList.Add("-d")
+  [void]$argList.Add($DistroName)
+  [void]$argList.Add("--cd")
+  [void]$argList.Add("~")
+  [void]$argList.Add("-e")
+  [void]$argList.Add("/bin/sh")
+  [void]$argList.Add("-s")
+  if ($ShArgs -and $ShArgs.Count -gt 0) {
+    [void]$argList.Add("--")
+    foreach ($sa in $ShArgs) { [void]$argList.Add([string]$sa) }
+  }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = "wsl.exe"
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardInput = $true
+  $psi.CreateNoWindow = (-not $PassThruConsole)
+  if (-not $PassThruConsole) {
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+  }
+  if ($null -ne $psi.PSObject.Properties["ArgumentList"]) {
+    foreach ($item in $argList) { [void]$psi.ArgumentList.Add($item) }
+  } else {
+    $psi.Arguments = (($argList | ForEach-Object { Format-WslWin32Arg $_ }) -join " ")
+  }
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+  if (-not $proc.Start()) {
+    throw "Failed to start wsl.exe for distro '$DistroName'."
+  }
+  $lfScript = ($Script -replace "`r`n", "`n") -replace "`r", ""
+  if (-not $lfScript.EndsWith("`n")) { $lfScript += "`n" }
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($lfScript)
+  try {
+    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $proc.StandardInput.BaseStream.Flush()
+    $proc.StandardInput.Close()
+  } catch {}
+  if ($PassThruConsole) {
+    $proc.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $proc.ExitCode; Stdout = ""; Stderr = "" }
+  }
+  $outTask = $proc.StandardOutput.ReadToEndAsync()
+  $errTask = $proc.StandardError.ReadToEndAsync()
+  $proc.WaitForExit()
+  return [pscustomobject]@{
+    ExitCode = $proc.ExitCode
+    Stdout   = ($outTask.GetAwaiter().GetResult() -replace "`0", "")
+    Stderr   = ($errTask.GetAwaiter().GetResult() -replace "`0", "")
+  }
+}
+
 $hostNode = Resolve-SharedHostNode
 
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -122,15 +212,15 @@ Write-Host "Staged native ext4 runner: $($staged.runnerPath) (zero /mnt dependen
 # Step 2: Run dsh-wsl-doctor inside real WSL 2 kernel via shared Linux Node resolver
 Write-Host "`n[2/5] Running dsh-wsl-doctor --strict-wsl2 inside '$Distro'..."
 $wslNodeBootstrap = '[ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true; CLEAN_PATH=""; OLD_IFS="$IFS"; IFS=":"; for p in $PATH; do case "$p" in /mnt/*|"") ;; *) CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$p" ;; esac; done; IFS="$OLD_IFS"; export PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.volta/bin:/usr/local/bin:/usr/bin:/bin${CLEAN_PATH:+:$CLEAN_PATH}"; exec node "$@"'
-$doctorArgs = @("-d", $Distro, "--cd", "~", "--", "sh", "-c", $wslNodeBootstrap, "dsh-wsl-doctor", $staged.doctorPath, "--strict-wsl2")
+$doctorShArgs = @($staged.doctorPath, "--strict-wsl2")
 if ($Profile) {
-  $doctorArgs += @("--profile", $Profile)
+  $doctorShArgs += @("--profile", $Profile)
 }
 if ($UpstreamProxy) {
-  $doctorArgs += @("--proxy", $UpstreamProxy)
+  $doctorShArgs += @("--proxy", $UpstreamProxy)
 }
-& wsl.exe @doctorArgs
-if ($LASTEXITCODE -ne 0) {
+$doctorRes = Invoke-WslShStdin -DistroName $Distro -Script $wslNodeBootstrap -ShArgs $doctorShArgs -PassThruConsole
+if ($doctorRes.ExitCode -ne 0) {
   throw "dsh-wsl-doctor reported BLOCKED verdict inside WSL 2 distro '$Distro'!"
 }
 
@@ -161,7 +251,7 @@ $linuxRepo = ""
 $prevErrPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-  $wslPathOut = & wsl.exe -d $Distro --cd ~ -- wslpath -a ($RepoRoot.Replace('\', '/')) 2>$null
+  $wslPathOut = & wsl.exe -d $Distro --cd ~ -e wslpath -a ($RepoRoot.Replace('\', '/')) 2>$null
   if ($LASTEXITCODE -eq 0 -and $wslPathOut) {
     $linuxRepo = ($wslPathOut -join "`n").Trim()
   }
@@ -173,7 +263,7 @@ if ($linuxRepo) {
   $prevErrPref = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   try {
-    & wsl.exe -d $Distro --cd ~ -- test -f "$linuxRepo/scripts/run-tests.mjs" 2>$null
+    & wsl.exe -d $Distro --cd ~ -e test -f "$linuxRepo/scripts/run-tests.mjs" 2>$null
     $hasRunTests = ($LASTEXITCODE -eq 0)
   } finally {
     $ErrorActionPreference = $prevErrPref
@@ -181,8 +271,8 @@ if ($linuxRepo) {
 }
 if ($hasRunTests) {
   $runTestSh = '[ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true; CLEAN_PATH=""; OLD_IFS="$IFS"; IFS=":"; for p in $PATH; do case "$p" in /mnt/*|"") ;; *) CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$p" ;; esac; done; IFS="$OLD_IFS"; export PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.volta/bin:/usr/local/bin:/usr/bin:/bin${CLEAN_PATH:+:$CLEAN_PATH}"; export DSH_STRICT_KERNEL_TESTS=1; cd "$1" && exec node scripts/run-tests.mjs --suite linux-sandbox'
-  & wsl.exe -d $Distro --cd ~ -- sh -c $runTestSh dsh-test $linuxRepo
-  if ($LASTEXITCODE -ne 0) {
+  $runTestRes = Invoke-WslShStdin -DistroName $Distro -Script $runTestSh -ShArgs @($linuxRepo) -PassThruConsole
+  if ($runTestRes.ExitCode -ne 0) {
     throw "Real kernel sandbox test suite failed inside WSL 2!"
   }
 } else {
@@ -197,8 +287,8 @@ if ($usbipd) {
   $prevErrPref = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   try {
-    $vhciOut = & wsl.exe -d $Distro --cd ~ -- sh -c 'if [ -d /sys/devices/platform/vhci_hcd.0 ] || [ -d /sys/module/vhci_hcd ]; then echo vhci-ready; else echo vhci-unloaded; fi' 2>$null
-    $lsusbOut = & wsl.exe -d $Distro --cd ~ -- sh -c 'command -v lsusb >/dev/null 2>&1 && echo yes || echo no' 2>$null
+    $vhciOut = (Invoke-WslShStdin -DistroName $Distro -Script 'if [ -d /sys/devices/platform/vhci_hcd.0 ] || [ -d /sys/module/vhci_hcd ]; then echo vhci-ready; else echo vhci-unloaded; fi').Stdout
+    $lsusbOut = (Invoke-WslShStdin -DistroName $Distro -Script 'command -v lsusb >/dev/null 2>&1 && echo yes || echo no').Stdout
   } finally {
     $ErrorActionPreference = $prevErrPref
   }
