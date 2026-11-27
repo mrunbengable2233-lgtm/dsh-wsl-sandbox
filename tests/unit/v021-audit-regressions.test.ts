@@ -1235,8 +1235,12 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
     }
   });
 
-  it('keeps all wsl.exe spawners quote-free with -e /bin/sh, handles WSL 3.0.5.0 versions, and supports -Offline bootstrap', () => {
+  it('keeps all wsl.exe spawners quote-free with -e /bin/sh and --cd /, handles WSL 3.0.5.0 versions, and supports -Offline bootstrap', () => {
     const assertCleanWslArgs = (args: readonly string[], label: string): void => {
+      const cdIdx = args.indexOf('--cd');
+      assert.notEqual(cdIdx, -1, `${label} must pass --cd`);
+      assert.equal(args[cdIdx + 1], '/', `${label} must pass --cd / (never --cd ~)`);
+      assert.equal(args.includes('~'), false, `${label} must never contain ~ in wsl.exe args`);
       assert.ok(args.includes('-e'), `${label} must use -e direct exec instead of -- login shell`);
       assert.equal(args.includes('--'), false, `${label} must not pass '--' login shell separator before shell script`);
       for (const a of args) {
@@ -1270,6 +1274,7 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
 
     const probeWithUser = buildProbeUserInvocation('Debian', 'ss');
     assert.ok(probeWithUser);
+    assert.equal(probeWithUser.args[probeWithUser.args.indexOf('--cd') + 1], '/');
     const eIdxWithUser = probeWithUser.args.indexOf('-e');
     assert.notEqual(eIdxWithUser, -1);
     assert.equal(probeWithUser.args[eIdxWithUser + 1], '/bin/sh');
@@ -1278,6 +1283,7 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
 
     const probeNoUser = buildProbeUserInvocation('Debian');
     assert.ok(probeNoUser);
+    assert.equal(probeNoUser.args[probeNoUser.args.indexOf('--cd') + 1], '/');
     assert.equal(probeNoUser.args.includes('--'), false);
     assert.ok(probeNoUser.args.includes('-e'));
     assert.equal(probeNoUser.input.includes(0x0d), false);
@@ -1306,15 +1312,31 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
       assert.equal(/"--"\s*,\s*"(?:sh|bash)"\s*,\s*"-c"/i.test(content), false, `${rel} must not contain '"--", "sh", "-c"'`);
     }
 
+    // Static check that ZERO active scripts/docs/prompts pass `--cd ~` (prevents pwsh 7.3+ ~ -> C:\Users\... expansion)
+    for (const rel of [
+      '.agents/skills/dsh-wsl-env-setup/SKILL.md',
+      'packages/bootstrap/prompts/wsl-env-setup.md',
+      'packages/dsh-plugin/src/prompt-injector.ts',
+      'packages/bootstrap/install-dsh-plugin.ps1',
+      'packages/bootstrap/uninstall-dsh-plugin.ps1',
+      'tests/windows-wsl-verify/verify-wsl2.ps1',
+    ]) {
+      const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      assert.equal(/--cd\s+~(?:\s|$|`)/m.test(text), false, `${rel} must not contain unquoted --cd ~ (use --cd /)`);
+      assert.equal(/["']--cd["']\s*,\s*["']~["']/.test(text), false, `${rel} must not pass "--cd", "~"`);
+    }
+
     const installPs1 = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'bootstrap', 'install-dsh-plugin.ps1'), 'utf8');
     assert.match(installPs1, /\[switch\]\$Offline/);
     assert.match(installPs1, /function Invoke-WslShStdin/);
+    assert.match(installPs1, /\[SECURITY\]/);
 
     const provSh = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'bootstrap', 'provision-wsl.sh'), 'utf8');
     assert.match(provSh, /--offline\)/);
     assert.match(provSh, /--no-download/);
+    assert.match(provSh, /df -PT/);
 
-    // Controlled AI Bootstrap Gate permits -Offline install & -e /bin/sh run-doctor.sh after preview
+    // Controlled AI Bootstrap Gate permits -Offline install & -e /bin/sh --cd / run-doctor.sh after preview
     const previewedState = {
       active: true,
       phase: '2-previewed' as const,
@@ -1333,7 +1355,7 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
     assert.equal(offlineEval.bootstrapAction, 'install');
 
     const doctorCmd =
-      'wsl.exe -d Debian --cd ~ -e /bin/sh .local/share/dsh-wsl-sandbox/runner/run-doctor.sh --strict-wsl2 --profile standard --json';
+      "wsl.exe -d Debian --cd / -e /bin/sh -c 'cd && exec /bin/sh .local/share/dsh-wsl-sandbox/runner/run-doctor.sh --strict-wsl2 --profile standard --json'";
     const docEval = evaluateBootstrapCommandGate(doctorCmd, evaluatePwshCommand(doctorCmd), previewedState);
     assert.equal(docEval.verdict.decision, 'ask');
     assert.equal(docEval.bootstrapAction, 'probe');

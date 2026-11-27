@@ -78,8 +78,16 @@ export function buildHostNodeChildEnv(
     env[k] = v;
   }
   for (const [k, v] of Object.entries(extraEnv)) {
-    if (v === undefined) delete env[k];
-    else env[k] = v;
+    if (v === undefined) {
+      delete env[k];
+      for (const existingKey of Object.keys(env)) {
+        if (existingKey.toUpperCase() === k.toUpperCase()) {
+          delete env[existingKey];
+        }
+      }
+    } else {
+      env[k] = v;
+    }
   }
   return env;
 }
@@ -192,12 +200,13 @@ export function findLocalLinuxSharedNode(homeDir = os.homedir())                
 }
 
 /**
- * 在 `wsl.exe -d <Distro> --cd ~ --` 后执行的 POSIX `sh -c` 启动脚本：
- * 主动切回 `$HOME`（兼容 `< 2.4` 旧版 WSL）、剥离 `/mnt/*` 宿主机 `PATH`，并跨 `.dsh-wsl-env.sh`、
+ * 在 `wsl.exe -d <Distro> --cd / -e /bin/sh` 后执行的 POSIX启动脚本：
+ * 校对真实 Linux `$HOME`（拒绝 `/mnt/*`）、主动切回 `$HOME`、剥离 `/mnt/*` 宿主机 `PATH`，并跨 `.dsh-wsl-env.sh`、
  * `~/.dsh/runtime/bin`、`mise`、`nvm`、`fnm`、`volta`、`asdf`、NixOS profile 与 `/usr/bin` 查找共享 Linux Node，
  * 随后以 `exec` 原地替换进程（保持精确 PID，零 Shell 字符串插值）。
  */
 export const WSL_SHARED_NODE_EXEC_SH = [
+  'case "${HOME:-}" in ""|/mnt/*) PW_HOME="$(awk -F: -v u="$(id -un)" \'$1 == u { print $6; exit }\' /etc/passwd 2>/dev/null || true)"; [ -n "$PW_HOME" ] && export HOME="$PW_HOME" ;; esac',
   'cd "$HOME" 2>/dev/null || true',
   'NODE_SPEC="$1"',
   'TARGET_SCRIPT="$2"',
@@ -284,7 +293,7 @@ export function buildWslNodeSpawnArgs(options
     failSandbox('INVALID_SETUP', `Invalid Linux username: ${String(options.username)}`);
   }
   const nodeSpec = validateWslNodeExecutable(options.nodeExecutable);
-  const args           = ['-d', options.distro, '--cd', '~'];
+  const args           = ['-d', options.distro, '--cd', '/'];
   if (options.username) {
     args.push('-u', options.username);
   }

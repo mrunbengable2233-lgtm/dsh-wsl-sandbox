@@ -132,7 +132,7 @@ function Invoke-WslShStdin {
   [void]$argList.Add("-d")
   [void]$argList.Add($DistroName)
   [void]$argList.Add("--cd")
-  [void]$argList.Add("~")
+  [void]$argList.Add("/")
   if ($LinuxUsername -and $LinuxUsername.Trim() -ne "") {
     [void]$argList.Add("-u")
     [void]$argList.Add($LinuxUsername.Trim())
@@ -152,6 +152,9 @@ function Invoke-WslShStdin {
   $psi.UseShellExecute = $false
   $psi.RedirectStandardInput = $true
   $psi.CreateNoWindow = (-not $PassThruConsole)
+  if ($psi.EnvironmentVariables.ContainsKey("WSLENV")) {
+    $psi.EnvironmentVariables.Remove("WSLENV")
+  }
   if (-not $PassThruConsole) {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -337,7 +340,7 @@ if ($DryRun) {
   Write-Host "[DRY-RUN] Upstream Proxy      : $(if ($Proxy) { $Proxy } else { '(none)' })"
   Write-Host "[DRY-RUN] Config target       : $(Join-Path $cfgDir 'config.json') (owner-only ACL, created only after probe/provision readiness)"
   Write-Host "[DRY-RUN] Backup snapshot dir : $backupDir (read-only .wslconfig.orig & wsl.conf.<distro>.orig, SHA-256 deduplicated)"
-  Write-Host "[DRY-RUN] Native ext4 stage   : `$HOME/.local/share/dsh-wsl-sandbox/runner/ (via stage-wsl-runner.mjs --cd ~)"
+  Write-Host "[DRY-RUN] Native ext4 stage   : `$HOME/.local/share/dsh-wsl-sandbox/runner/ (via stage-wsl-runner.mjs --cd /)"
   Write-Host "[DRY-RUN] Provision flag      : Provision=$([bool]$Provision), Offline=$([bool]$Offline), UpdateConfig=$([bool]$UpdateConfig), UpsertAgentsMd=$([bool]$UpsertAgentsMd), RestoreWslConfig=$([bool]$RestoreWslConfig)"
   Write-Host "[DRY-RUN] Script SHA-256 install-dsh-plugin.ps1 : $selfSha"
   Write-Host "[DRY-RUN] Script SHA-256 stage-wsl-runner.mjs   : $(Get-FileSha256Hex -FilePath $stagePath)"
@@ -629,7 +632,7 @@ if ($BackupOnly) {
   exit 0
 }
 
-# 1. Probe real non-root Linux user & $HOME inside target WSL 2 distro (using --cd ~ + -e /bin/sh -s stdin so Windows NTFS is NEVER locked and WSL 3.0.5.0 never mangles quotes)
+# 1. Probe real non-root Linux user & $HOME inside target WSL 2 distro (using --cd / + -e /bin/sh -s stdin so pwsh never expands ~ to C:\Users\..., Windows NTFS is NEVER locked, and WSL 3.0.5.0 never mangles quotes)
 $hasExplicitUser = -not [string]::IsNullOrWhiteSpace($Username)
 if ($hasExplicitUser) {
   $Username = $Username.Trim()
@@ -638,8 +641,8 @@ if ($hasExplicitUser) {
   }
 }
 $probeUserSh = @'
-cd "$HOME" 2>/dev/null || true
-u_uid="$(id -u)"; u_name="$(id -un)"; u_home="$HOME"
+u_uid="$(id -u)"; u_name="$(id -un)"; u_home="${HOME:-}"
+case "$u_home" in ""|/mnt/*) u_home="$(awk -F: -v u="$u_name" '$1 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)" ;; esac
 if [ -z "$1" ] && [ "$u_uid" = "0" ] && [ -r /etc/passwd ]; then
   pw="$(awk -F: '$3 >= 1000 && $3 < 65534 && $1 != "nobody" && $6 ~ /^\// { print $3 "\t" $1 "\t" $6; exit }' /etc/passwd 2>/dev/null || true)"
   if [ -n "$pw" ]; then
@@ -671,8 +674,14 @@ $linuxHome = $parts[2].Trim()
 if ($linuxUid -eq 0) {
   throw "WSL distro '$Distro' default user is root (UID 0). Create a non-root user or pass -Username <user>; dsh-wsl-sandbox blocks UID 0."
 }
+if (-not $linuxHome.StartsWith("/") -or $linuxHome -imatch '^/mnt(?:/|$)') {
+  throw "[SECURITY] Refusing WSL Linux home under Windows /mnt or non-POSIX path for distro '$Distro' user '$linuxUser': $linuxHome"
+}
 if (-not $WorkspaceRoot -or $WorkspaceRoot.Trim() -eq "") {
   $WorkspaceRoot = "$linuxHome/workspace"
+}
+if (-not $WorkspaceRoot.StartsWith("/") -or $WorkspaceRoot -imatch '^/mnt(?:/|$)') {
+  throw "[SECURITY] Refusing WSL workspaceRoot under Windows /mnt or non-POSIX directory: $WorkspaceRoot"
 }
 Write-Host "[1/5] Probed WSL user: $linuxUser (uid=$linuxUid, home=$linuxHome) -> workspaceRoot=$WorkspaceRoot" -ForegroundColor Green
 Add-InstallLog "Probed WSL user=$linuxUser uid=$linuxUid home=$linuxHome workspace=$WorkspaceRoot"
@@ -687,7 +696,7 @@ try {
 }
 $wsExistedBefore = if ($wsCheckRes -and $wsCheckRes.Stdout) { ($wsCheckRes.Stdout.Trim() -split "`r?`n" | Select-Object -Last 1).Trim() } else { "0" }
 $createdDefaultWorkspace = ($wsExistedBefore -ne "1")
-$mkdirRes = Invoke-WslShStdin -DistroName $Distro -LinuxUsername $linuxUser -Script 'mkdir -p "$1"' -ShArgs @($WorkspaceRoot)
+$mkdirRes = Invoke-WslShStdin -DistroName $Distro -LinuxUsername $linuxUser -Script 'case "$1" in ""|/mnt/*) echo "[SECURITY] Refusing workspace under /mnt/*" >&2; exit 2 ;; esac; mkdir -p "$1"' -ShArgs @($WorkspaceRoot)
 if ($mkdirRes.ExitCode -ne 0) {
   throw "Failed creating workspace directory '$WorkspaceRoot' inside '$Distro' (exit $($mkdirRes.ExitCode))"
 }
@@ -717,11 +726,18 @@ if ($hostNode) {
     $stageFallbackSh = (@'
 set -eu
 umask 077
-cd "$HOME" 2>/dev/null || true
+case "${HOME:-}" in ""|/mnt/*) PW_HOME="$(awk -F: -v u="$(id -un)" '$1 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)"; [ -n "$PW_HOME" ] && export HOME="$PW_HOME" ;; esac
+case "${HOME:-}" in ""|/mnt/*) echo "[SECURITY] Refusing WSL staging into missing or Windows /mnt HOME: ${HOME:-}" >&2; exit 2 ;; esac
+HOME_FS="$(df -PT "$HOME" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+case "$HOME_FS" in 9p|drvfs|cifs|smb*) echo "[SECURITY] Refusing WSL staging into non-native Windows filesystem ($HOME_FS): $HOME" >&2; exit 2 ;; esac
+cd "$HOME"
 TARGET="$HOME/.local/share/dsh-wsl-sandbox/runner"
+case "$TARGET" in /mnt/*) echo "[SECURITY] Refusing staging target under /mnt/*: $TARGET" >&2; exit 2 ;; esac
 PARENT="$(dirname "$TARGET")"
 mkdir -p "$PARENT"
 chmod 700 "$PARENT" 2>/dev/null || true
+PARENT_FS="$(df -PT "$PARENT" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+case "$PARENT_FS" in 9p|drvfs|cifs|smb*) echo "[SECURITY] Refusing staging target on non-native Windows filesystem ($PARENT_FS): $PARENT" >&2; exit 2 ;; esac
 rm -rf "$TARGET"
 mkdir -p "$TARGET"
 chmod 700 "$TARGET"
@@ -734,11 +750,14 @@ fi
 '@) -replace "`r`n", "`n"
     $stageB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($stageFallbackSh + "`n"))
     $stageCmd = "export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; exec 3<&0; printf %s $stageB64 | base64 -d | /bin/sh"
-    $stageArgs = @("-d", $Distro, "--cd", "~", "-u", $linuxUser, "-e", "/bin/sh", "-c", $stageCmd, "stage-wsl")
+    $stageArgs = @("-d", $Distro, "--cd", "/", "-u", $linuxUser, "-e", "/bin/sh", "-c", $stageCmd, "stage-wsl")
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "wsl.exe"
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
+    if ($psi.EnvironmentVariables.ContainsKey("WSLENV")) {
+      $psi.EnvironmentVariables.Remove("WSLENV")
+    }
     if ($null -ne $psi.PSObject.Properties["ArgumentList"]) {
       foreach ($sa in $stageArgs) { [void]$psi.ArgumentList.Add($sa) }
     } else {
@@ -768,6 +787,7 @@ Add-InstallLog "Staged runnerPath=$($staged.runnerPath)"
 
 # 3. Probe WSL sandbox & shared Linux Node readiness BEFORE enabling config.json (correct startup sequence!)
 $wslReadinessCheck = (@'
+case "${HOME:-}" in ""|/mnt/*) PW_HOME="$(awk -F: -v u="$(id -un)" '$1 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)"; [ -n "$PW_HOME" ] && export HOME="$PW_HOME" ;; esac
 cd "$HOME" 2>/dev/null || true
 [ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true
 NIX_USER="${USER:-${HOME##*/}}"
@@ -806,6 +826,7 @@ if (-not $doProvision -and -not $effectiveNonInteractive) {
 }
 
 $wslDoctorExecSh = @'
+case "${HOME:-}" in ""|/mnt/*) PW_HOME="$(awk -F: -v u="$(id -un)" '$1 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)"; [ -n "$PW_HOME" ] && export HOME="$PW_HOME" ;; esac
 cd "$HOME" 2>/dev/null || true
 [ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true
 NIX_USER="${USER:-${HOME##*/}}"
@@ -821,7 +842,7 @@ exec node "$1" --strict-wsl2 --profile "$2"
 
 if ($doProvision) {
   Write-Host "[3/5] Provisioning '$Distro' with profile='$Profile', mirror='$Mirror', step='$Step', offline=$([bool]$Offline)..." -ForegroundColor Cyan
-  $provArgs = @("-d", $Distro, "--cd", "~", "-u", $linuxUser, "-e", "bash", $staged.provisionScriptPath, "--profile", $Profile, "--mirror", $Mirror, "--step", $Step)
+  $provArgs = @("-d", $Distro, "--cd", "/", "-u", $linuxUser, "-e", "bash", $staged.provisionScriptPath, "--profile", $Profile, "--mirror", $Mirror, "--step", $Step)
   if ($Offline) { $provArgs += "--offline" }
   if ($Proxy) { $provArgs += @("--proxy", $Proxy) }
   $needSudoPrompt = $false
@@ -837,16 +858,20 @@ if ($doProvision) {
   }
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
+  $prevWslEnv = $env:WSLENV
+  Remove-Item Env:\WSLENV -ErrorAction SilentlyContinue
   try {
     if ($needSudoPrompt) {
       Write-Host "      Detected redirected non-TTY stdin and sudo password required; opening interactive WSL console window for sudo auth..." -ForegroundColor Yellow
-      $provProc = Start-Process -FilePath "wsl.exe" -ArgumentList $provArgs -Wait -PassThru
+      $provArgStr = ($provArgs | ForEach-Object { Format-WslWin32Arg $_ }) -join " "
+      $provProc = Start-Process -FilePath "wsl.exe" -ArgumentList $provArgStr -Wait -PassThru
       $provExit = $provProc.ExitCode
     } else {
       & wsl.exe @provArgs
       $provExit = $LASTEXITCODE
     }
   } finally {
+    if ($null -ne $prevWslEnv) { $env:WSLENV = $prevWslEnv }
     $ErrorActionPreference = $prevEap
   }
   $prevEap = $ErrorActionPreference
@@ -858,16 +883,29 @@ if ($doProvision) {
   }
   $missingBins = if ($missAfterRes.ExitCode -eq 0 -and $missAfterRes.Stdout) { ($missAfterRes.Stdout.Trim() -split "`r?`n" | Select-Object -Last 1).Trim() } else { "probe-failed" }
   if ($provExit -ne 0) {
+    $provTail = ""
+    try {
+      $tailRes = Invoke-WslShStdin -DistroName $Distro -LinuxUsername $linuxUser -Script 'f="$(ls -1t "$HOME/.config/dsh-wsl-sandbox/logs"/provision-*.log 2>/dev/null | head -n 1 || true)"; [ -n "$f" ] && tail -n 15 "$f" 2>/dev/null || true'
+      if ($tailRes.ExitCode -eq 0 -and $tailRes.Stdout) {
+        $provTail = $tailRes.Stdout.Trim()
+      }
+    } catch {}
+    if ($provTail) {
+      Write-Host "      --- Last lines from WSL provision log ---" -ForegroundColor DarkYellow
+      Write-Host $provTail -ForegroundColor DarkGray
+      Add-InstallLog "provision-log-tail: $($provTail -replace "`r?`n", ' | ')"
+    }
     Add-InstallLog "WARN/ERR: provision-wsl.sh exited with $provExit (readiness=$missingBins, offline=$([bool]$Offline))"
     if ($missingBins -eq "READY") {
       Write-Host "[WARN] provision-wsl.sh exited with code $provExit (offline or optional toolchain download unreachable)," -ForegroundColor Yellow
       Write-Host "       but mandatory sandbox & Linux Node primitives (bwrap, prlimit, socat, node) are READY in '$Distro'." -ForegroundColor Yellow
       Write-Host "       Continuing with config.json & dsh-wsl-doctor; re-run with -Provision when online to complete '$Profile' tools." -ForegroundColor Yellow
     } else {
+      $tailSummary = if ($provTail) { " Last provision log lines:`n$provTail" } else { "" }
       $offlineHint = if ($Offline) {
-        "Offline mode (-Offline) could not find or install mandatory Linux binaries ($missingBins) inside '$Distro'. Native ext4 runner has been staged to '$($staged.runnerPath)'. Install bubblewrap, util-linux, socat, and nodejs (>= 20) inside WSL or re-run with -Provision when online."
+        "Offline mode (-Offline) could not find or install mandatory Linux binaries ($missingBins) inside '$Distro'. Native ext4 runner has been staged to '$($staged.runnerPath)'. Install bubblewrap, util-linux, socat, and nodejs (>= 20) inside WSL or re-run with -Provision when online.$tailSummary"
       } else {
-        "provision-wsl.sh exited with code $provExit inside '$Distro' and mandatory binaries ($missingBins) remain missing. If this host is currently offline, pass -Offline (or omit -Provision once bubblewrap/util-linux/socat/nodejs are installed locally)."
+        "provision-wsl.sh exited with code $provExit inside '$Distro' and mandatory binaries ($missingBins) remain missing. If this host is currently offline, pass -Offline (or omit -Provision once bubblewrap/util-linux/socat/nodejs are installed locally).$tailSummary"
       }
       throw $offlineHint
     }
@@ -875,7 +913,7 @@ if ($doProvision) {
   Add-InstallLog "Provisioning completed for profile=$Profile step=$Step readiness=$missingBins"
 } else {
   Write-Host "[3/5] Provisioning skipped (readiness=$missingBins). Run anytime without /mnt dependency:" -ForegroundColor Yellow
-  Write-Host "      wsl.exe -d $Distro --cd ~ -u $linuxUser -e bash `"$($staged.provisionScriptPath)`" --profile $Profile --mirror $Mirror --step $Step"
+  Write-Host "      wsl.exe -d $Distro --cd / -u $linuxUser -e bash `"$($staged.provisionScriptPath)`" --profile $Profile --mirror $Mirror --step $Step"
 }
 
 $sandboxEnabled = ($missingBins -eq "READY")

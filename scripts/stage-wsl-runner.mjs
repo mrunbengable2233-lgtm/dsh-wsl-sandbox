@@ -280,12 +280,19 @@ function buildStageInvocation(options) {
   const stageScript = [
     'set -eu',
     'umask 077',
-    'cd "$HOME" 2>/dev/null || true',
+    'case "${HOME:-}" in ""|/mnt/*) PW_HOME="$(awk -F: -v u="$(id -un)" \'$1 == u { print $6; exit }\' /etc/passwd 2>/dev/null || true)"; [ -n "$PW_HOME" ] && export HOME="$PW_HOME" ;; esac',
+    'case "${HOME:-}" in ""|/mnt/*) echo "[SECURITY] Refusing WSL staging into missing or Windows /mnt HOME: ${HOME:-}" >&2; exit 2 ;; esac',
+    'HOME_FS="$(df -PT "$HOME" 2>/dev/null | awk \'NR==2 { print $2 }\' || true)"',
+    'case "$HOME_FS" in 9p|drvfs|cifs|smb*) echo "[SECURITY] Refusing WSL staging into non-native Windows filesystem ($HOME_FS): $HOME" >&2; exit 2 ;; esac',
+    'cd "$HOME" 2>/dev/null || { echo "[SECURITY] Cannot cd to Linux HOME: $HOME" >&2; exit 2; }',
     `SUBDIR=${posixSingleQuote(targetSubdir)}`,
     'TARGET="$HOME/$SUBDIR"',
+    'case "$TARGET" in /mnt/*) echo "[SECURITY] Refusing staging target under /mnt/*: $TARGET" >&2; exit 2 ;; esac',
     'PARENT="$(dirname "$TARGET")"',
     'mkdir -p "$PARENT"',
     'chmod 700 "$PARENT" 2>/dev/null || true',
+    'PARENT_FS="$(df -PT "$PARENT" 2>/dev/null | awk \'NR==2 { print $2 }\' || true)"',
+    'case "$PARENT_FS" in 9p|drvfs|cifs|smb*) echo "[SECURITY] Refusing staging target on non-native Windows filesystem ($PARENT_FS): $PARENT" >&2; exit 2 ;; esac',
     'TMP_DIR="$TARGET.tmp.$$"',
     'OLD_DIR="$TARGET.old.$$"',
     'rm -rf "$TMP_DIR" "$OLD_DIR"',
@@ -307,7 +314,7 @@ function buildStageInvocation(options) {
     'export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; ' +
     `exec 3<&0; printf %s ${b64} | base64 -d | /bin/sh`;
 
-  const args = ['-d', distro, '--cd', '~'];
+  const args = ['-d', distro, '--cd', '/'];
   if (username) {
     args.push('-u', username);
   }

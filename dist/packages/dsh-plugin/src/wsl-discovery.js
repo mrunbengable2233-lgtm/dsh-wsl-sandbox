@@ -496,8 +496,9 @@ export async function discoverWslDistrosAsync()                              {
 }
 
 /**
- * 构建带 `--cd ~` 与 `-e /bin/sh -s` 的非 root WSL 用户探针调用参数与纯 LF stdin 脚本，
- * 不在 `wsl.exe` 命令行参数中传递任何双引号或 `$()`，彻底规避 WSL 3.0.5.0 / PowerShell 参数串改。
+ * 构建带 `--cd /` 与 `-e /bin/sh -s` 的非 root WSL 用户探针调用参数与纯 LF stdin 脚本：
+ * 使用 `--cd /` 彻底避免 PowerShell 7 将未加引号的 `~` 展开为 `C:\Users\...` 导致进入 `/mnt/c`，
+ * 且不在 `wsl.exe` 命令行参数中传递任何双引号或 `$()`，彻底规避 WSL 3.0.5.0 / PowerShell 参数串改。
  */
 export function buildProbeUserInvocation(
   distro        ,
@@ -507,13 +508,13 @@ export function buildProbeUserInvocation(
   const trimmedUser = username?.trim();
   if (trimmedUser && !isValidLinuxUsername(trimmedUser)) return null;
 
-  const args = ['-d', distro, '--cd', '~'];
+  const args = ['-d', distro, '--cd', '/'];
   if (trimmedUser) {
     args.push('-u', trimmedUser);
   }
   const probeSh = [
-    'cd "$HOME" 2>/dev/null || true',
-    'u_uid="$(id -u)"; u_name="$(id -un)"; u_home="$HOME"',
+    'u_uid="$(id -u)"; u_name="$(id -un)"; u_home="${HOME:-}"',
+    'case "$u_home" in ""|/mnt/*) u_home="$(awk -F: -v u="$u_name" \'$1 == u { print $6; exit }\' /etc/passwd 2>/dev/null || true)" ;; esac',
     'if [ -z "$1" ] && [ "$u_uid" = "0" ] && [ -r /etc/passwd ]; then',
     '  pw="$(awk -F: \'$3 >= 1000 && $3 < 65534 && $1 != "nobody" && $6 ~ /^\\// { print $3 "\\n" $1 "\\n" $6; exit }\' /etc/passwd 2>/dev/null || true)"',
     '  if [ -n "$pw" ]; then',
@@ -555,7 +556,7 @@ function parseProbeUserStdout(distro        , rawStdout        )                
 
 /**
  * Probes the real non-root Linux UID, username, $HOME, and OS ID inside a registered WSL 2 distro.
- * Uses `--cd ~` so it never locks any Windows NTFS directory, and pipes the script via LF stdin.
+ * Uses `--cd /` so PowerShell tilde expansion or Windows NTFS locks never happen, and pipes the script via LF stdin.
  */
 export function probeWslDistroUser(distro        , username         )                          {
   if (process.platform !== 'win32' || isHostSpawnDisabled()) return null;

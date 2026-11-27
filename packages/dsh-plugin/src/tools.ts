@@ -192,7 +192,7 @@ async function defaultCheckStagedVersion(
   if (process.platform !== 'win32' || isHostSpawnDisabled() || !isValidDistroName(distro)) {
     return null;
   }
-  const args = ['-d', distro, '--cd', '~'];
+  const args = ['-d', distro, '--cd', '/'];
   if (username && isValidLinuxUsername(username)) {
     args.push('-u', username);
   }

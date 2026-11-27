@@ -83,8 +83,8 @@ node ~/.local/share/dsh-wsl-sandbox/runner/dist/packages/bootstrap/src/doctor.js
 
 ### 1. WSL Manager 导入/导出与磁盘迁移兼容（零资源管理器依赖、零文件夹占用）
 - 使用 **WSL Manager** 等工具导入/导出并迁移 VHDX 磁盘到 `D:\WSL` / `E:\WSL` 后，该实例常会从 Windows 资源管理器左侧「Linux」导航栏消失，但仍正常注册在 `wsl.exe -l -v` 与 `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss` 注册表项下。
-- 本插件通过 `wsl.exe -d <Distro> --cd ~` 与只读 `Lxss` 注册表发现这些实例，并通过纯 Node.js POSIX tar 流（`scripts/stage-wsl-runner.mjs`）将 Runner 部署至 WSL 原生 `ext4`（`$HOME/.local/share/dsh-wsl-sandbox/runner/`），**彻底不依赖 `/mnt/c` 或资源管理器左侧栏**。
-- 正因不从 `/mnt/c` 运行代码且启动时固定 `--cd ~`，禁用插件、关闭 DSH 或卸载插件目录时**不会产生不可解除的 Windows 文件夹占用锁**。
+- 本插件通过 `wsl.exe -d <Distro> --cd /` 与只读 `Lxss` 注册表发现这些实例，并通过纯 Node.js POSIX tar 流（`scripts/stage-wsl-runner.mjs`）将 Runner 部署至 WSL 原生 `ext4`（`$HOME/.local/share/dsh-wsl-sandbox/runner/`），**彻底不依赖 `/mnt/c` 或资源管理器左侧栏**。
+- 正因不从 `/mnt/c` 运行代码且启动时固定 `--cd /`（彻底避免 PowerShell 将 `--cd ~` 展开成 `C:\Users\...`），禁用插件、关闭 DSH 或卸载插件目录时**不会产生不可解除的 Windows 文件夹占用锁**。
 
 ### 2. 配置目录权限隔离与 WSL Settings / WSL Manager 共用路径保护
 - **共用路径声明**：Windows 官方 **WSL Settings**、第三方 **WSL Manager** 与本插件读写的都是同一套配置文件（`%USERPROFILE%\.wslconfig` 与 `/etc/wsl.conf`）。本插件默认**绝不自动改写**它们。
@@ -141,7 +141,7 @@ node ~/.local/share/dsh-wsl-sandbox/runner/dist/packages/bootstrap/src/doctor.js
 - **低版本 WSL（`< 2.4.0` / `< 2.4.4`）审计要点**：
   1. Windows `< 2.0` 旧版系统内置 Inbox WSL 不支持 `wsl.exe --version`；`wsl-discovery.ts` 提供 `parseWslVersionOutput` 安全识别并降级提示；
   2. 新版单文件 `.wsl` 发行版格式（如新版 Arch / Ubuntu）与 `wsl --install --name` 均需 WSL **`>= 2.4.4`**，旧版仍应使用传统 `--install -d` 或 `--import`；
-  3. 全链路 `wsl.exe` 调用同时传 `--cd ~` 并在远端 `sh -c` 显式前置 `cd "$HOME" 2>/dev/null || true`，规避 `< 2.4` 偶发的初始工作目录回落 `/mnt/c` 问题。
+  3. 全链路 `wsl.exe` 调用统一传 `--cd /`（规避 pwsh `~` 展开为 `C:\Users\...`）并在远端 `/bin/sh` 中按 `/etc/passwd` 校对真实 `$HOME` 后再 `cd "$HOME"`，彻底杜绝目录落回 `/mnt/c`。
 
 ### 8. 持久化落盘清单（13 项全透明对账）与一键可逆卸载
 

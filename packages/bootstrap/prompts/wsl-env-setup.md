@@ -19,9 +19,9 @@
 
 #### 步骤 1/4：只读探测并确认 3 项选型
 1. 独立执行 `wsl.exe -l -v`（如需识别 WSL Manager 迁移磁盘路径，再独立查询只读 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss`），过滤掉 `docker-desktop` 等容器内部实例。
-2. 对用户指定的目标发行版执行单条只读探针（必须带 `--cd ~`）：
+2. 对用户指定的目标发行版执行单条只读探针（必须使用 `--cd /` 后再在 Linux 内 `cd`，严禁给 `--cd` 传未加引号的 `~`）：
    ```powershell
-   wsl.exe -d <distro> --cd ~ -- sh -c 'id; head -n 3 /etc/os-release 2>/dev/null; uname -r; uname -m; command -v bwrap prlimit socat node python3 git rg fdfind fd jq uv go cargo mise || true'
+   wsl.exe -d <distro> --cd / -e /bin/sh -c 'cd && id; pwd; head -n 3 /etc/os-release 2>/dev/null; uname -r; uname -m; command -v bwrap prlimit socat node python3 git rg fdfind fd jq uv go cargo mise || true'
    ```
 3. 与用户确认：**目标 WSL 2 发行版**、**工具链档位（`core` ~350MB / `standard` ~1.2GB / `universal` ~3.5GB）**、以及**是否开启 `--mirror cn` / `--proxy`**。
 
@@ -51,6 +51,6 @@
 
 #### 步骤 4/4：闭环实机验收
 ```powershell
-wsl.exe -d <目标发行版> --cd ~ -- node ~/.local/share/dsh-wsl-sandbox/runner/dist/packages/bootstrap/src/doctor.js --strict-wsl2 --profile <所选档位> --json
+wsl.exe -d <目标发行版> --cd / -e /bin/sh -c 'cd && exec /bin/sh .local/share/dsh-wsl-sandbox/runner/run-doctor.sh --strict-wsl2 --profile <所选档位> --json'
 ```
 核验 `os.isWsl2`、`user.nonRoot`、`sandbox.unprivilegedUserns`、`seccompIoUringBlocked`、`seccompAfVsockBlocked`、`escapeMaskSelfTest`、`configMaskSelfTest` 与 `configDirPermsOk` 全部通过；随后首次 `wsl_bash` 绑定成功后引导通道自动关闭。

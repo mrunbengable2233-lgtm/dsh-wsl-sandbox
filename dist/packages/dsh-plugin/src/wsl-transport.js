@@ -47,8 +47,8 @@ const DEFAULT_HEARTBEAT_MS = 30_000;
  * Persistent NDJSON RPC transport connecting the DSH Host plugin to `wsl-runner`.
  *
  * Lifecycle, shared-Node & leak-prevention invariants:
- * - Always uses `shell: false` on the Windows host and passes `--cd ~` to `wsl.exe` so the Linux
- *   runner NEVER holds an open working-directory handle on any Windows NTFS plugin or project folder.
+ * - Always uses `shell: false` on the Windows host and passes `--cd /` to `wsl.exe` (immune to PowerShell
+ *   tilde expansion) so the Linux runner NEVER touches or holds open handles on any Windows NTFS folder.
  * - Shares Node.js cleanly:
  *   - On `local-linux`: reuses DSH's own `process.execPath` carrier (`ELECTRON_RUN_AS_NODE=1` when
  *     inside Electron DSH Desktop, with `NODE_OPTIONS`/`TSX_*` scrubbed).
@@ -137,6 +137,7 @@ export class WslTransport {
       });
       env = buildHostNodeChildEnv(process.env, {
         DSH_WSL_RUNNER_LEASE_MS: leaseMs > 0 ? String(leaseMs) : undefined,
+        WSLENV: undefined,
       });
     } else {
       const hostNode = resolveSharedHostNodeRuntime(this.options.nodeExecutable);
