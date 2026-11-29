@@ -424,10 +424,10 @@ async function handleRequest(req            )                   {
       );
 
     case 'fs.delete':
-      return fsService.delete(p                                                        );
+      return fsService.delete(p                                                                                  );
 
     case 'fs.move':
-      return fsService.move(p                                                                    );
+      return fsService.move(p                                                                                              );
 
     case 'proc.exec': {
       const execParams = withManagedProxy({ ...(p                             ), ownerRunnerId: runnerId });

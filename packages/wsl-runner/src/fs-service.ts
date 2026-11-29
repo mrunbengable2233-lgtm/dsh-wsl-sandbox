@@ -813,9 +813,47 @@ export class ConfinedFsService {
     return { matches, truncated };
   }
 
-  delete(params: { binding: SessionBinding; path: string }): { deleted: true } {
+  private containsProtectedOrMaskedEntry(
+    dirReal: string,
+    rootReal: string,
+    insideShare: boolean,
+    maskEnv: boolean,
+  ): boolean {
+    let seen = 0;
+    const stack: string[] = [dirReal];
+    while (stack.length > 0) {
+      const curr = stack.pop()!;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(curr, { withFileTypes: true });
+      } catch {
+        return true; // fail closed if directory cannot be inspected
+      }
+      for (const ent of entries) {
+        seen += 1;
+        if (seen > 10_000) return true;
+        const full = posix.join(curr, ent.name);
+        if (isProtectedWorkspaceWrite(rootReal, full).blocked) {
+          return true;
+        }
+        if (!insideShare && isMaskedEnvRead(rootReal, full, maskEnv)) {
+          return true;
+        }
+        if (ent.isDirectory() && !ent.isSymbolicLink()) {
+          stack.push(full);
+        }
+      }
+    }
+    return false;
+  }
+
+  delete(params: { binding: SessionBinding; path: string; maskEnvSecrets?: boolean }): { deleted: true } {
     const res = resolveConfinedFsPath(params.binding, params.path, true, { allowDanglingSymlink: true });
     assertWriteAllowed(params.binding, res, params.path);
+    const maskEnv = params.maskEnvSecrets !== false;
+    if (!res.insideShare && isMaskedEnvRead(res.rootReal, res.realPath, maskEnv)) {
+      failSandbox('POLICY_BLOCK', `Protected/masked .env* secret file cannot be deleted: ${params.path}`);
+    }
     if (res.realPath === res.rootReal) {
       failSandbox('POLICY_BLOCK', 'Cannot delete workspaceRoot itself');
     }
@@ -827,13 +865,31 @@ export class ConfinedFsService {
     return { deleted: true };
   }
 
-  move(params: { binding: SessionBinding; from: string; to: string }): { moved: true } {
+  move(params: { binding: SessionBinding; from: string; to: string; maskEnvSecrets?: boolean }): { moved: true } {
     const src = resolveConfinedFsPath(params.binding, params.from, true, { allowDanglingSymlink: true });
     const dst = resolveConfinedFsPath(params.binding, params.to, false, { allowDanglingSymlink: false });
     assertWriteAllowed(params.binding, src, params.from);
     assertWriteAllowed(params.binding, dst, params.to);
+    const maskEnv = params.maskEnvSecrets !== false;
+    if (!src.insideShare && isMaskedEnvRead(src.rootReal, src.realPath, maskEnv)) {
+      failSandbox('POLICY_BLOCK', `Protected/masked .env* secret file cannot be moved: ${params.from}`);
+    }
+    if (!dst.insideShare && isMaskedEnvRead(dst.rootReal, dst.realPath, maskEnv)) {
+      failSandbox('POLICY_BLOCK', `Cannot move into protected/masked .env* path: ${params.to}`);
+    }
     if (src.realPath === src.rootReal) {
       failSandbox('POLICY_BLOCK', 'Cannot move workspaceRoot itself');
+    }
+    if (dst.realPath === src.realPath || dst.realPath.startsWith(src.realPath + '/')) {
+      failSandbox('POLICY_BLOCK', `Cannot move directory into itself: ${params.from} -> ${params.to}`);
+    }
+    const srcSt = fs.lstatSync(src.realPath);
+    if (srcSt.isDirectory() && this.containsProtectedOrMaskedEntry(src.realPath, src.rootReal, src.insideShare, maskEnv)) {
+      failSandbox('POLICY_BLOCK', `Refusing to move directory containing protected config or masked .env* files: ${params.from}`);
+    }
+    const dstSt = lstatOrNull(dst.realPath);
+    if (dstSt?.isSymbolicLink()) {
+      failSandbox('POLICY_BLOCK', `Refusing to overwrite symlink destination via move: ${params.to}`);
     }
     fs.mkdirSync(posix.dirname(dst.realPath), { recursive: true });
     fs.renameSync(src.realPath, dst.realPath);

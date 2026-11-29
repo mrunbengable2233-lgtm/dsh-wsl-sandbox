@@ -431,6 +431,9 @@ export class ConfigStore {
                    persistToDisk         ;
           config                  ;
                    listeners = new Set                      ();
+          lastLoadedConfigMtimeMs                    ;
+          lastMtimeCheckPerfMs = 0;
+          isReloadingFromDisk = false;
 
   constructor(options    
                       
@@ -440,6 +443,28 @@ export class ConfigStore {
     this.filePath = options?.filePath ?? getDefaultConfigPath();
     this.persistToDisk = options?.persistToDisk ?? true;
     this.config = this.loadOrInit(options?.initial);
+    this.lastLoadedConfigMtimeMs = this.readDiskMtimeMs();
+    this.lastMtimeCheckPerfMs = performance.now();
+  }
+
+          readDiskMtimeMs()                     {
+    if (!this.persistToDisk) return undefined;
+    try {
+      return fs.statSync(this.filePath).mtimeMs;
+    } catch {
+      return undefined;
+    }
+  }
+
+          maybeReloadIfDiskChanged()       {
+    if (!this.persistToDisk || this.isReloadingFromDisk) return;
+    const now = performance.now();
+    if (now - this.lastMtimeCheckPerfMs < 250) return;
+    this.lastMtimeCheckPerfMs = now;
+    const diskMtime = this.readDiskMtimeMs();
+    if (diskMtime !== undefined && diskMtime !== this.lastLoadedConfigMtimeMs) {
+      this.reloadFromDisk();
+    }
   }
 
   getConfigFilePath()         {
@@ -456,6 +481,7 @@ export class ConfigStore {
 
   /** 判断当前配置是否已通过安装脚本或人工确认完成初始化 */
   isInitialized()          {
+    this.maybeReloadIfDiskChanged();
     if (this.persistToDisk && hasInstallManifest(this.getConfigDir())) return true;
     if (this.config.initialized === true) return true;
     if (this.config.initialized === false) return false;
@@ -475,7 +501,7 @@ export class ConfigStore {
     const hasManifest = this.persistToDisk && hasInstallManifest(configDir);
     if (this.persistToDisk && fs.existsSync(this.filePath)) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'))                             ;
+        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8').replace(/^\uFEFF/, ''))                             ;
         const mergedAdvanced =
           initial?.advanced || parsed.advanced
             ? {
@@ -551,6 +577,8 @@ export class ConfigStore {
       }
       if (lastErr) throw lastErr;
       hardenPrivatePath(this.filePath, 'file');
+      this.lastLoadedConfigMtimeMs = this.readDiskMtimeMs();
+      this.lastMtimeCheckPerfMs = performance.now();
     } finally {
       if (fs.existsSync(tmpPath)) {
         try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
@@ -559,6 +587,7 @@ export class ConfigStore {
   }
 
   get()                   {
+    this.maybeReloadIfDiskChanged();
     return this.config;
   }
 
@@ -570,8 +599,9 @@ export class ConfigStore {
       return this.config;
     }
     const prev = this.config;
+    this.isReloadingFromDisk = true;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'))                             ;
+      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8').replace(/^\uFEFF/, ''))                             ;
       const mergedAdvanced =
         parsed.advanced
           ? {
@@ -604,6 +634,10 @@ export class ConfigStore {
       return next;
     } catch {
       return this.config;
+    } finally {
+      this.isReloadingFromDisk = false;
+      this.lastLoadedConfigMtimeMs = this.readDiskMtimeMs();
+      this.lastMtimeCheckPerfMs = performance.now();
     }
   }
 
@@ -644,6 +678,14 @@ export class ConfigStore {
           : this.config.initialized;
     const nextOobeDismissed =
       patch.oobeDismissed !== undefined ? patch.oobeDismissed : this.config.oobeDismissed;
+    const hasUsernamePatch = Object.prototype.hasOwnProperty.call(patch, 'username');
+    const trimmedUsername = typeof patch.username === 'string' ? patch.username.trim() : '';
+    const distroChanged = patch.distro !== undefined && patch.distro !== this.config.distro;
+    const nextUsername = hasUsernamePatch
+      ? (trimmedUsername ? trimmedUsername : undefined)
+      : distroChanged
+        ? undefined
+        : this.config.username;
     return this.commit({
       ...this.config,
       enabled: patch.enabled ?? this.config.enabled,
@@ -651,7 +693,7 @@ export class ConfigStore {
       ...(nextOobeDismissed !== undefined ? { oobeDismissed: nextOobeDismissed } : {}),
       transportMode: patch.transportMode ?? this.config.transportMode,
       distro: patch.distro ?? this.config.distro,
-      username: patch.username !== undefined ? patch.username : this.config.username,
+      username: nextUsername,
       workspaceRoot: patch.workspaceRoot ?? this.config.workspaceRoot,
       runnerPath: patch.runnerPath ?? this.config.runnerPath,
       wslNodePath: patch.wslNodePath !== undefined ? patch.wslNodePath : this.config.wslNodePath,

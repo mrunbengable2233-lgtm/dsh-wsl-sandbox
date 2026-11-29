@@ -1,6 +1,6 @@
 {
   "name": "dsh-wsl-sandbox",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DeepSeek Harness (DSH) WSL 2 内核级沙箱与执行后端 | Codex-grade WSL 2 Linux kernel sandbox & execution backend (bwrap + seccomp-bpf + UDS proxy, official PowerShell AST & Bash guard, DIY distro auto-staging, zero host plugin conflicts).",
   "icon": "./icon.svg",
   "license": "GPL-3.0-only",

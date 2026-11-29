@@ -108,6 +108,19 @@ if [[ "$(id -u)" -eq 0 ]]; then
   exit 1
 fi
 
+CURRENT_USER="$(id -un 2>/dev/null || true)"
+case "${HOME:-}" in
+  ""|[!/]*|/mnt/*)
+    PW_HOME="$(awk -F: -v u="$CURRENT_USER" '$1 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)"
+    if [[ -z "$PW_HOME" ]] && command -v getent >/dev/null 2>&1 && [[ -n "$CURRENT_USER" ]]; then
+      PW_HOME="$(getent passwd "$CURRENT_USER" 2>/dev/null | awk -F: '{ print $6; exit }' || true)"
+    fi
+    if [[ "$PW_HOME" == /* && "$PW_HOME" != /mnt/* ]]; then
+      export HOME="$PW_HOME"
+    fi
+    ;;
+esac
+
 # Detect Linux distribution, libc, init system & NixOS immutability
 DISTRO_ID="linux"
 DISTRO_LIKE=""
@@ -126,7 +139,7 @@ if [[ "$DISTRO_ID" == "nixos" || -d /etc/nixos || -d /run/current-system ]]; the
 fi
 
 IS_MUSL="false"
-if ldd --version 2>&1 | grep -qi musl || ls /lib/ld-musl-* >/dev/null 2>&1; then
+if { ldd --version 2>&1 || true; } | grep -qi musl || ls /lib/ld-musl-* >/dev/null 2>&1; then
   IS_MUSL="true"
 fi
 
@@ -187,6 +200,55 @@ if command -v sudo >/dev/null 2>&1; then
 elif command -v doas >/dev/null 2>&1; then
   SUDO_CMD="doas"
 fi
+
+run_cmd() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    echo "[dry-run] $*"
+  else
+    "$@"
+  fi
+}
+
+run_priv() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    echo "[dry-run] ${SUDO_CMD:-sudo} $*"
+    return 0
+  fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+    return $?
+  fi
+  if [[ -z "$SUDO_CMD" ]]; then
+    echo "[ERROR] Neither sudo nor doas is installed to execute privileged command: $*" >&2
+    exit 1
+  fi
+  "$SUDO_CMD" "$@"
+}
+
+detect_path_fstype() {
+  local p="$1"
+  local fs_type=""
+  if command -v stat >/dev/null 2>&1; then
+    fs_type="$(stat -f -c '%T' "$p" 2>/dev/null || true)"
+    case "$fs_type" in
+      ext*|btrfs|xfs|zfs|f2fs|overlay|tmpfs|9p|v9fs|drvfs|cifs|smb*) printf '%s\n' "$fs_type"; return 0 ;;
+    esac
+  fi
+  if command -v findmnt >/dev/null 2>&1; then
+    fs_type="$(findmnt -n -o FSTYPE --target "$p" 2>/dev/null | sed -n '1p' || true)"
+    if [[ -n "$fs_type" ]]; then printf '%s\n' "$fs_type"; return 0; fi
+  fi
+  if command -v df >/dev/null 2>&1; then
+    fs_type="$(df -PT "$p" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+    if [[ -n "$fs_type" ]]; then printf '%s\n' "$fs_type"; return 0; fi
+  fi
+  if [[ -r /proc/mounts ]]; then
+    local abs_p
+    abs_p="$(readlink -f "$p" 2>/dev/null || printf '%s' "$p")"
+    fs_type="$(awk -v tgt="$abs_p" 'BEGIN { best_len=0; best_fs="" } { mp=$2; fs=$3; if (tgt == mp || index(tgt, (mp == "/" ? "/" : mp "/")) == 1) { if (length(mp) > best_len) { best_len=length(mp); best_fs=fs } } } END { print best_fs }' /proc/mounts 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$fs_type"
+}
 
 CURRENT_WSL_DISTRO="${WSL_DISTRO_NAME:-<YourDistro>}"
 
@@ -345,7 +407,7 @@ disable_wsl_automount() {
   echo "[note] /etc/wsl.conf is shared with Windows WSL Settings and WSL Manager. Original backed up read-only under $BACKUP_DIR."
   if [[ "$DRY_RUN" == "true" ]]; then
     echo "[dry-run] Write [automount] enabled = false to /etc/wsl.conf"
-    echo "[dry-run] Next: run 'wsl.exe --terminate ${CURRENT_WSL_DISTRO}' in Windows PowerShell (do NOT use --shutdown)"
+    echo "[dry-run] Next: run 'wsl.exe --terminate ${CURRENT_WSL_DISTRO}' in PowerShell 7 (pwsh) (do NOT use --shutdown)"
     return 0
   fi
   local tmp_conf
@@ -382,7 +444,7 @@ EOF
   run_priv chmod 644 /etc/wsl.conf
   rm -f "$tmp_conf"
   echo "[ok] Updated /etc/wsl.conf ([automount] enabled = false). Original backed up under $BACKUP_DIR."
-  echo "[next] Run ONLY 'wsl.exe --terminate ${CURRENT_WSL_DISTRO}' in Windows PowerShell to apply to this distro without killing other WSL distros."
+  echo "[next] Run ONLY 'wsl.exe --terminate ${CURRENT_WSL_DISTRO}' in PowerShell 7 (pwsh) to apply to this distro without killing other WSL distros."
 }
 
 restore_original_wsl_configs() {
@@ -395,7 +457,7 @@ restore_original_wsl_configs() {
   fi
   echo "=== [restore] Restoring original WSL configuration from $restore_dir ==="
   if [[ "$DRY_RUN" == "true" ]]; then
-    echo "[dry-run] Restore /etc/wsl.conf and package mirror sources from $restore_dir"
+    echo "[dry-run] Restore /etc/wsl.conf and /etc/apt sources from $CONFIG_ROOT/backups/apt (and legacy .bak if present)"
     return 0
   fi
   if [[ -f "$restore_dir/wsl.conf.orig" ]]; then
@@ -415,21 +477,57 @@ restore_original_wsl_configs() {
     echo "[info] No /etc/wsl.conf backup marker found in $restore_dir; left untouched."
   fi
 
-  local src
-  for src in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do
-    if [[ -f "${src}.bak" ]]; then
-      run_priv cp "${src}.bak" "$src"
-      echo "[ok] Restored $src from ${src}.bak"
-      if [[ "$remove_apt_bak" == "true" ]]; then
-        run_priv rm -f "${src}.bak"
-      fi
+  local apt_bk_root="$CONFIG_ROOT/backups/apt"
+  [[ ! -d "$apt_bk_root" && -d "$restore_dir/apt" ]] && apt_bk_root="$restore_dir/apt"
+  local restored_any="false"
+  if [[ -d "$apt_bk_root" ]]; then
+    local bk_file rel_apt dest_apt
+    while IFS= read -r bk_file; do
+      [[ -z "$bk_file" ]] && continue
+      rel_apt="${bk_file#$apt_bk_root/}"
+      dest_apt="/etc/apt/${rel_apt}"
+      run_priv mkdir -p "$(dirname "$dest_apt")"
+      run_priv cp "$bk_file" "$dest_apt"
+      run_priv chmod 644 "$dest_apt"
+      echo "[ok] Restored $dest_apt from $bk_file"
+      restored_any="true"
+    done < <(find "$apt_bk_root" -type f 2>/dev/null | sort || true)
+  fi
+
+  local legacy_bak orig_target
+  for legacy_bak in /etc/apt/sources.list.bak /etc/apt/sources.list.d/*.bak; do
+    [[ -f "$legacy_bak" ]] || continue
+    orig_target="${legacy_bak%.bak}"
+    if [[ "$restored_any" != "true" ]]; then
+      run_priv cp "$legacy_bak" "$orig_target"
+      run_priv chmod 644 "$orig_target"
+      echo "[ok] Restored $orig_target from legacy $legacy_bak"
     fi
+    run_priv rm -f "$legacy_bak"
   done
-  echo "[next] Run 'wsl.exe --terminate ${CURRENT_WSL_DISTRO}' in Windows PowerShell if /etc/wsl.conf was changed (avoids killing other distros)."
+  if [[ "$remove_apt_bak" == "true" ]]; then
+    rm -f /etc/apt/sources.list.d/*.bak 2>/dev/null || true
+  fi
+  echo "[next] Run 'wsl.exe --terminate ${CURRENT_WSL_DISTRO}' in PowerShell 7 (pwsh) if /etc/wsl.conf was changed (avoids killing other distros)."
 }
 
 uninstall_wsl_sandbox() {
   echo "=== [uninstall] Removing dsh-wsl-sandbox WSL artifacts (purgeToolchains=${PURGE_TOOLCHAINS}, dryRun=${DRY_RUN}) ==="
+
+  case "${HOME:-}" in
+    ""|[!/]*|/mnt/*)
+      echo "[SECURITY] Refusing uninstall cleanup when HOME resolves to empty, relative, or /mnt/*: ${HOME:-}" >&2
+      return 1
+      ;;
+  esac
+  local home_fs=""
+  home_fs="$(detect_path_fstype "$HOME")"
+  case "$home_fs" in
+    9p|v9fs|drvfs|cifs|smb*)
+      echo "[SECURITY] Refusing uninstall cleanup on Windows DrvFS/9p filesystem ($home_fs): $HOME" >&2
+      return 1
+      ;;
+  esac
 
   if [[ "$SKIP_RESTORE_ON_UNINSTALL" != "true" ]]; then
     restore_original_wsl_configs "true"
@@ -444,10 +542,12 @@ uninstall_wsl_sandbox() {
       else
         local tmp_rc
         tmp_rc="$(mktemp)"
-        grep -Fv '.dsh-wsl-env.sh' "$rc" > "$tmp_rc" || true
-        cat "$tmp_rc" > "$rc"
-        rm -f "$tmp_rc"
-        echo "[ok] Cleaned shell hook from $rc"
+        if [[ -n "$tmp_rc" && -f "$tmp_rc" ]]; then
+          grep -Fv '.dsh-wsl-env.sh' "$rc" > "$tmp_rc" || true
+          cat "$tmp_rc" > "$rc"
+          rm -f "$tmp_rc"
+          echo "[ok] Cleaned shell hook from $rc"
+        fi
       fi
     fi
   done
@@ -456,6 +556,7 @@ uninstall_wsl_sandbox() {
     if [[ "$DRY_RUN" == "true" ]]; then
       echo "[dry-run] Remove $HOME/.dsh-wsl-env.sh"
     else
+      chmod u+w "$HOME/.dsh-wsl-env.sh" 2>/dev/null || true
       rm -f "$HOME/.dsh-wsl-env.sh"
       echo "[ok] Removed $HOME/.dsh-wsl-env.sh"
     fi
@@ -463,6 +564,7 @@ uninstall_wsl_sandbox() {
 
   # 2. Optional toolchain delta rollback (from $MANIFEST_FILE)
   if [[ "$PURGE_TOOLCHAINS" == "true" ]]; then
+    export PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/go/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.volta/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
     if [[ -f "$MANIFEST_FILE" ]]; then
       echo "[uninstall] Rolling back newly installed toolchains & packages recorded in $MANIFEST_FILE ..."
       local uv_tools=() npm_globals=() created_paths=() installed_pkgs=()
@@ -483,20 +585,24 @@ uninstall_wsl_sandbox() {
           npm uninstall -g --prefix "$HOME/.local" "${npm_globals[@]}" 2>/dev/null || true
         fi
       fi
-      for p in "${created_paths[@]}"; do
-        if [[ -e "$p" || -L "$p" ]]; then
-          if [[ "$DRY_RUN" == "true" ]]; then
-            echo "[dry-run] Remove newly installed toolchain path: $p"
-          elif [[ "$p" == /usr/local/* || "$p" == /etc/* ]]; then
-            run_priv rm -rf "$p"
-            echo "[ok] Removed $p"
-          else
-            chmod -R u+w "$p" 2>/dev/null || true
-            rm -rf "$p"
-            echo "[ok] Removed $p"
+      if [[ ${#created_paths[@]} -gt 0 ]]; then
+        for p in "${created_paths[@]}"; do
+          [[ -n "$p" ]] || continue
+          case "$p" in /mnt/*|"/"|"$HOME"|"/usr"|"/usr/local"|"/etc") continue ;; esac
+          if [[ -e "$p" || -L "$p" ]]; then
+            if [[ "$DRY_RUN" == "true" ]]; then
+              echo "[dry-run] Remove newly installed toolchain path: $p"
+            elif [[ "$p" == /usr/local/* || "$p" == /etc/* ]]; then
+              run_priv rm -rf "$p"
+              echo "[ok] Removed $p"
+            else
+              chmod -R u+rwX "$p" 2>/dev/null || true
+              rm -rf "$p"
+              echo "[ok] Removed $p"
+            fi
           fi
-        fi
-      done
+        done
+      fi
       if [[ ${#installed_pkgs[@]} -gt 0 ]]; then
         if [[ "$DRY_RUN" == "true" ]]; then
           echo "[dry-run] Uninstall ${#installed_pkgs[@]} delta OS packages (${PKG_MGR}): ${installed_pkgs[*]}"
@@ -532,44 +638,30 @@ uninstall_wsl_sandbox() {
   for tmp_base in "/run/user/$(id -u)" "/dev/shm" "/tmp"; do
     [[ -d "$tmp_base" ]] || continue
     for d in "$tmp_base"/dsh-wsl-runner-* "$tmp_base"/dsh-wsl-proxy-*; do
-      [[ -e "$d" ]] || continue
+      [[ -e "$d" || -L "$d" ]] || continue
       if [[ "$DRY_RUN" == "true" ]]; then
         echo "[dry-run] Remove runtime temp dir: $d"
       else
-        chmod -R u+w "$d" 2>/dev/null || true
+        chmod -R u+rwX "$d" 2>/dev/null || true
         rm -rf "$d" 2>/dev/null || true
       fi
     done
   done
 
-  # 4. Remove workspace caches (~/.cache/dsh-wsl-sandbox) & staged runner/toolchains (~/.local/share/dsh-wsl-sandbox)
-  case "${HOME:-}" in
-    ""|/mnt/*)
-      echo "[SECURITY] Refusing uninstall cleanup when HOME resolves to empty or /mnt/*: ${HOME:-}" >&2
-      return 1
-      ;;
-  esac
-  local home_fs=""
-  home_fs="$(df -PT "$HOME" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
-  case "$home_fs" in
-    9p|drvfs|cifs|smb*)
-      echo "[SECURITY] Refusing uninstall cleanup on Windows DrvFS/9p filesystem ($home_fs): $HOME" >&2
-      return 1
-      ;;
-  esac
+  # 4. Remove workspace caches (~/.cache/dsh-wsl-sandbox) & staged runner/toolchains (~/.local/share/dsh-wsl-sandbox) & ~/.config/dsh-wsl-sandbox
   local plugin_dir
   for plugin_dir in "$HOME/.cache/dsh-wsl-sandbox" "$HOME/.local/share/dsh-wsl-sandbox" "$CONFIG_ROOT"; do
     case "$plugin_dir" in
-      /mnt/*)
-        echo "[SECURITY] Refusing to remove Windows /mnt path: $plugin_dir" >&2
+      ""|"/"|/mnt/*)
+        echo "[SECURITY] Refusing to remove Windows /mnt or root path: $plugin_dir" >&2
         continue
         ;;
     esac
-    if [[ -e "$plugin_dir" ]]; then
+    if [[ -e "$plugin_dir" || -L "$plugin_dir" ]]; then
       local dir_fs=""
-      dir_fs="$(df -PT "$plugin_dir" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+      dir_fs="$(detect_path_fstype "$plugin_dir")"
       case "$dir_fs" in
-        9p|drvfs|cifs|smb*)
+        9p|v9fs|drvfs|cifs|smb*)
           echo "[SECURITY] Refusing to remove non-native Windows filesystem ($dir_fs): $plugin_dir" >&2
           continue
           ;;
@@ -577,7 +669,7 @@ uninstall_wsl_sandbox() {
       if [[ "$DRY_RUN" == "true" ]]; then
         echo "[dry-run] Unlock read-only files & remove directory: $plugin_dir"
       else
-        chmod -R u+w "$plugin_dir" 2>/dev/null || true
+        chmod -R u+rwX "$plugin_dir" 2>/dev/null || true
         rm -rf "$plugin_dir"
         echo "[ok] Removed $plugin_dir"
       fi
@@ -606,9 +698,9 @@ uninstall_wsl_sandbox() {
   if [[ -n "$target_ws" && ( "$CREATED_DEFAULT_WORKSPACE" == "true" || "$target_ws" == "$HOME/workspace" ) ]]; then
     if [[ -d "$target_ws" ]]; then
       local ws_fs=""
-      ws_fs="$(df -PT "$target_ws" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+      ws_fs="$(detect_path_fstype "$target_ws")"
       case "$ws_fs" in
-        9p|drvfs|cifs|smb*)
+        9p|v9fs|drvfs|cifs|smb*)
           echo "[SECURITY] Refusing to touch Windows DrvFS workspace ($ws_fs): $target_ws" >&2
           ;;
         *)
@@ -668,32 +760,21 @@ if [[ -n "$PROXY" ]]; then
   echo "[info] Using upstream proxy: $PROXY"
 fi
 
-run_cmd() {
-  if [[ "$DRY_RUN" == "true" ]]; then
-    echo "[dry-run] $*"
-  else
-    "$@"
-  fi
-}
-
-run_priv() {
-  if [[ "$DRY_RUN" == "true" ]]; then
-    echo "[dry-run] ${SUDO_CMD:-sudo} $*"
-    return 0
-  fi
-  if [[ -z "$SUDO_CMD" ]]; then
-    echo "[ERROR] Neither sudo nor doas is installed to execute privileged command: $*" >&2
-    exit 1
-  fi
-  "$SUDO_CMD" "$@"
-}
-
 has_all_bins() {
   local b
   for b in "$@"; do
     command -v "$b" >/dev/null 2>&1 || return 1
   done
   return 0
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
 }
 
 PKG_UPDATED="false"
@@ -711,28 +792,26 @@ pkg_update() {
     PKG_UPDATED="true"
     return 0
   fi
+  local proxy_env=()
+  [[ -n "${HTTP_PROXY:-}" ]] && proxy_env+=("http_proxy=$HTTP_PROXY" "HTTP_PROXY=$HTTP_PROXY")
+  [[ -n "${HTTPS_PROXY:-}" ]] && proxy_env+=("https_proxy=$HTTPS_PROXY" "HTTPS_PROXY=$HTTPS_PROXY")
+  [[ -n "${ALL_PROXY:-}" ]] && proxy_env+=("all_proxy=$ALL_PROXY" "ALL_PROXY=$ALL_PROXY")
   local upd_rc=0
   case "$PKG_MGR" in
     apt)
-      run_priv env DEBIAN_FRONTEND=noninteractive \
-        ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} \
-        ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        apt-get update -y || upd_rc=$?
+      run_priv env DEBIAN_FRONTEND=noninteractive ${proxy_env[@]+"${proxy_env[@]}"} apt-get update -y || upd_rc=$?
       ;;
     dnf)
-      run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        dnf makecache -y || upd_rc=$?
+      run_priv env ${proxy_env[@]+"${proxy_env[@]}"} dnf makecache -y || upd_rc=$?
       ;;
     pacman)
       echo "[info] Arch pacman: skipping standalone 'pacman -Sy' (partial-upgrade hazard); using 'pacman -Syu --needed' during install."
       ;;
     zypper)
-      run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        zypper --non-interactive refresh || upd_rc=$?
+      run_priv env ${proxy_env[@]+"${proxy_env[@]}"} zypper --non-interactive refresh || upd_rc=$?
       ;;
     apk)
-      run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
-        apk update || upd_rc=$?
+      run_priv env ${proxy_env[@]+"${proxy_env[@]}"} apk update || upd_rc=$?
       ;;
     *)
       echo "[warn] Unsupported Linux package manager on '${DISTRO_PRETTY}'. Will verify whether required binaries are already present."
@@ -771,7 +850,7 @@ record_manifest_entries() {
   if [[ -f "$MANIFEST_FILE" ]]; then
     while IFS= read -r item; do
       [[ -n "$item" ]] && existing+=("$item")
-    done < <(grep -o '"[^"]*:[^"]*"' "$MANIFEST_FILE" 2>/dev/null | tr -d '"' || true)
+    done < <(grep -oE '"(pkg|uv|npm|path):[^"]*"' "$MANIFEST_FILE" 2>/dev/null | tr -d '"' || true)
   fi
   local item seen
   for item in "$@"; do
@@ -832,15 +911,17 @@ pkg_install() {
   fi
 
   local inst_rc=0
+  local proxy_env=()
+  [[ -n "${HTTP_PROXY:-}" ]] && proxy_env+=("http_proxy=$HTTP_PROXY" "HTTP_PROXY=$HTTP_PROXY")
+  [[ -n "${HTTPS_PROXY:-}" ]] && proxy_env+=("https_proxy=$HTTPS_PROXY" "HTTPS_PROXY=$HTTPS_PROXY")
+  [[ -n "${ALL_PROXY:-}" ]] && proxy_env+=("all_proxy=$ALL_PROXY" "ALL_PROXY=$ALL_PROXY")
   case "$PKG_MGR" in
     apt)
       if [[ "$OFFLINE_MODE" == "true" ]]; then
         run_priv env DEBIAN_FRONTEND=noninteractive \
           apt-get install -y --no-download --no-install-recommends "${inst_targets[@]}" || inst_rc=$?
       else
-        run_priv env DEBIAN_FRONTEND=noninteractive \
-          ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} \
-          ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
+        run_priv env DEBIAN_FRONTEND=noninteractive ${proxy_env[@]+"${proxy_env[@]}"} \
           apt-get install -y --no-install-recommends "${inst_targets[@]}" || inst_rc=$?
       fi
       ;;
@@ -848,20 +929,20 @@ pkg_install() {
       if [[ "$OFFLINE_MODE" == "true" ]]; then
         run_priv dnf install -y --cacheonly --skip-unavailable "${inst_targets[@]}" || inst_rc=$?
       else
-        run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
+        run_priv env ${proxy_env[@]+"${proxy_env[@]}"} \
           dnf install -y --skip-unavailable "${inst_targets[@]}" || inst_rc=$?
       fi
       ;;
     pacman)
-      run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
+      run_priv env ${proxy_env[@]+"${proxy_env[@]}"} \
         pacman -Syu --needed --noconfirm "${inst_targets[@]}" || inst_rc=$?
       ;;
     zypper)
-      run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
+      run_priv env ${proxy_env[@]+"${proxy_env[@]}"} \
         zypper --non-interactive install --no-recommends "${inst_targets[@]}" || inst_rc=$?
       ;;
     apk)
-      run_priv env ${HTTP_PROXY:+http_proxy="$HTTP_PROXY"} ${HTTPS_PROXY:+https_proxy="$HTTPS_PROXY"} \
+      run_priv env ${proxy_env[@]+"${proxy_env[@]}"} \
         apk add --no-cache "${inst_targets[@]}" || inst_rc=$?
       ;;
     *)
@@ -899,11 +980,11 @@ persist_profile_and_env() {
 
   cat > "$profile_json" <<EOF
 {
-  "profile": "${PROFILE}",
-  "mirror": "${MIRROR}",
-  "distroId": "${DISTRO_ID}",
-  "distroPrettyName": "${DISTRO_PRETTY}",
-  "updatedAt": "${now_iso}"
+  "profile": "$(json_escape "$PROFILE")",
+  "mirror": "$(json_escape "$MIRROR")",
+  "distroId": "$(json_escape "$DISTRO_ID")",
+  "distroPrettyName": "$(json_escape "$DISTRO_PRETTY")",
+  "updatedAt": "$(json_escape "$now_iso")"
 }
 EOF
   chmod 600 "$profile_json"
@@ -912,7 +993,28 @@ EOF
 # Managed by dsh-wsl-sandbox provision-wsl.sh (profile=${PROFILE}, mirror=${MIRROR})
 export DSH_WSL_PROFILE="${PROFILE}"
 export DSH_WSL_MIRROR="${MIRROR}"
-export PATH="\$HOME/.dsh/runtime/bin:\$HOME/.local/share/dsh/node/bin:\$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:\$HOME/.local/share/dsh-wsl-sandbox/toolchains/go/bin:\$HOME/.local/share/mise/shims:\$HOME/.local/bin:\$HOME/.nvm/current/bin:\$HOME/.volta/bin:\$HOME/.cargo/bin:\$HOME/.bun/bin:\$HOME/.nix-profile/bin:/etc/profiles/per-user/\${USER:-}/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/go/bin:\$PATH"
+for _dsh_dir in \
+  "/usr/local/go/bin" \
+  "/nix/var/nix/profiles/default/bin" \
+  "/run/current-system/sw/bin" \
+  "/etc/profiles/per-user/\${USER:-}/bin" \
+  "\$HOME/.nix-profile/bin" \
+  "\$HOME/.bun/bin" \
+  "\$HOME/.cargo/bin" \
+  "\$HOME/.volta/bin" \
+  "\$HOME/.nvm/current/bin" \
+  "\$HOME/.local/bin" \
+  "\$HOME/.local/share/mise/shims" \
+  "\$HOME/.local/share/dsh-wsl-sandbox/toolchains/go/bin" \
+  "\$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin" \
+  "\$HOME/.local/share/dsh/node/bin" \
+  "\$HOME/.dsh/runtime/bin"; do
+  case ":\$PATH:" in
+    *":\$_dsh_dir:"*) ;;
+    *) export PATH="\$_dsh_dir:\$PATH" ;;
+  esac
+done
+unset _dsh_dir
 EOF
 
   if [[ "$MIRROR" == "cn" ]]; then
@@ -948,6 +1050,25 @@ EOF
   . "$env_file"
 }
 
+rewrite_apt_file_to_tuna() {
+  local src_file="$1"
+  local scheme="$2"
+  local out_file="$3"
+  sed -E \
+    -e "s|https?://(deb\\.debian\\.org|cdn-fastly\\.deb\\.debian\\.org|ftp\\.[a-z0-9.-]+\\.debian\\.org)/debian-security|${scheme}://mirrors.tuna.tsinghua.edu.cn/debian-security|g" \
+    -e "s|https?://security\\.debian\\.org/debian-security|${scheme}://mirrors.tuna.tsinghua.edu.cn/debian-security|g" \
+    -e "s|https?://security\\.debian\\.org/?([[:space:]]|\$)|${scheme}://mirrors.tuna.tsinghua.edu.cn/debian-security\\1|g" \
+    -e "s|https?://(deb\\.debian\\.org|cdn-fastly\\.deb\\.debian\\.org|ftp\\.[a-z0-9.-]+\\.debian\\.org)/debian|${scheme}://mirrors.tuna.tsinghua.edu.cn/debian|g" \
+    -e "s|https?://(([a-z0-9-]+\\.)?archive|security)\\.ubuntu\\.com/ubuntu|${scheme}://mirrors.tuna.tsinghua.edu.cn/ubuntu|g" \
+    -e "s|https?://ports\\.ubuntu\\.com/ubuntu-ports|${scheme}://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports|g" \
+    -e "s|https?://ports\\.ubuntu\\.com/ubuntu|${scheme}://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports|g" \
+    -e "s|https?://http\\.kali\\.org/kali|${scheme}://mirrors.tuna.tsinghua.edu.cn/kali|g" \
+    "$src_file" > "$out_file"
+  if [[ "$scheme" == "https" ]]; then
+    sed -i -E 's|http://mirrors\.tuna\.tsinghua\.edu\.cn/|https://mirrors.tuna.tsinghua.edu.cn/|g' "$out_file"
+  fi
+}
+
 configure_pkg_cn_mirror() {
   if [[ "$MIRROR" != "cn" ]]; then
     return 0
@@ -956,29 +1077,99 @@ configure_pkg_cn_mirror() {
     echo "[step:base] Non-APT distro (${DISTRO_ID}/${PKG_MGR}): keeping distro repos untouched; toolchain CN mirrors (PyPI/uv/npm/Go/Rust) are configured."
     return 0
   fi
-  echo "[step:base] Configuring Tsinghua TUNA APT mirror for ${DISTRO_ID} (with .bak backup)..."
-  if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
-    if [[ ! -f /etc/apt/sources.list.d/ubuntu.sources.bak ]]; then
-      run_priv cp /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/ubuntu.sources.bak
-    fi
-    run_priv sed -i -E 's|https?://(archive|security|ports)\.ubuntu\.com/ubuntu|https://mirrors.tuna.tsinghua.edu.cn/ubuntu|g' \
-      /etc/apt/sources.list.d/ubuntu.sources
-  elif [[ -f /etc/apt/sources.list.d/debian.sources ]]; then
-    if [[ ! -f /etc/apt/sources.list.d/debian.sources.bak ]]; then
-      run_priv cp /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/debian.sources.bak
-    fi
-    run_priv sed -i -E 's|https?://deb\.debian\.org/debian|https://mirrors.tuna.tsinghua.edu.cn/debian|g' \
-      /etc/apt/sources.list.d/debian.sources
-  elif [[ -f /etc/apt/sources.list ]]; then
-    if [[ ! -f /etc/apt/sources.list.bak ]]; then
-      run_priv cp /etc/apt/sources.list /etc/apt/sources.list.bak
-    fi
-    run_priv sed -i -E \
-      -e 's|https?://(archive|security|ports)\.ubuntu\.com/ubuntu|https://mirrors.tuna.tsinghua.edu.cn/ubuntu|g' \
-      -e 's|https?://deb\.debian\.org/debian|https://mirrors.tuna.tsinghua.edu.cn/debian|g' \
-      -e 's|https?://http\.kali\.org/kali|https://mirrors.tuna.tsinghua.edu.cn/kali|g' \
-      /etc/apt/sources.list
+
+  local scheme="http"
+  if [[ -r /etc/ssl/certs/ca-certificates.crt && -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    scheme="https"
+  else
+    echo "[step:base] CA bundle not yet present; temporarily using http://mirrors.tuna.tsinghua.edu.cn until ca-certificates installs."
   fi
+
+  local apt_files=()
+  [[ -f /etc/apt/sources.list ]] && apt_files+=(/etc/apt/sources.list)
+  local f
+  for f in /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do
+    [[ -f "$f" ]] && apt_files+=("$f")
+  done
+
+  if [[ ${#apt_files[@]} -eq 0 ]]; then
+    echo "[warn] No /etc/apt/sources.list or /etc/apt/sources.list.d/*.{sources,list} files found; skipping APT mirror rewrite." >&2
+    return 0
+  fi
+
+  local apt_bk_root="$CONFIG_ROOT/backups/apt"
+  if [[ "$DRY_RUN" != "true" ]]; then
+    mkdir -p "$apt_bk_root" "$apt_bk_root/sources.list.d"
+    chmod 700 "$CONFIG_ROOT" "$CONFIG_ROOT/backups" "$apt_bk_root" "$apt_bk_root/sources.list.d" 2>/dev/null || true
+    # Clean legacy .bak inside /etc/apt/sources.list* after migrating pristine snapshot into $apt_bk_root
+    local legacy_bak orig_from_bak rel_bak
+    for legacy_bak in /etc/apt/sources.list.bak /etc/apt/sources.list.d/*.bak; do
+      [[ -f "$legacy_bak" ]] || continue
+      orig_from_bak="${legacy_bak%.bak}"
+      rel_bak="${orig_from_bak#/etc/apt/}"
+      if [[ ! -f "$apt_bk_root/$rel_bak" ]]; then
+        mkdir -p "$(dirname "$apt_bk_root/$rel_bak")"
+        save_readonly_file "$legacy_bak" "$apt_bk_root/$rel_bak"
+      fi
+      run_priv rm -f "$legacy_bak"
+    done
+  fi
+
+  local changed_files=0 already_tuna_files=0
+  local changed_names=()
+  for f in "${apt_files[@]}"; do
+    local tmp_apt orig_hash new_hash rel_apt
+    tmp_apt="$(mktemp)"
+    rewrite_apt_file_to_tuna "$f" "$scheme" "$tmp_apt"
+    orig_hash="$(file_sha256 "$f")"
+    new_hash="$(file_sha256 "$tmp_apt")"
+    if [[ -n "$new_hash" && "$orig_hash" != "$new_hash" ]]; then
+      if [[ "$DRY_RUN" == "true" ]]; then
+        changed_files=$((changed_files + 1))
+        changed_names+=("$f")
+      else
+        rel_apt="${f#/etc/apt/}"
+        if [[ ! -f "$apt_bk_root/$rel_apt" ]]; then
+          mkdir -p "$(dirname "$apt_bk_root/$rel_apt")"
+          chmod 700 "$(dirname "$apt_bk_root/$rel_apt")" 2>/dev/null || true
+          save_readonly_file "$f" "$apt_bk_root/$rel_apt"
+          echo "[backup] Saved pristine $f -> $apt_bk_root/$rel_apt"
+        fi
+        if [[ "$BACKUP_DIR" != "$CONFIG_ROOT/backups" && ! -f "$BACKUP_DIR/apt/$rel_apt" ]]; then
+          mkdir -p "$(dirname "$BACKUP_DIR/apt/$rel_apt")"
+          save_readonly_file "$apt_bk_root/$rel_apt" "$BACKUP_DIR/apt/$rel_apt"
+        fi
+        run_priv cp "$tmp_apt" "$f"
+        run_priv chmod 644 "$f"
+        changed_files=$((changed_files + 1))
+        changed_names+=("$f")
+      fi
+    elif grep -q 'mirrors\.tuna\.tsinghua\.edu\.cn' "$f" 2>/dev/null; then
+      already_tuna_files=$((already_tuna_files + 1))
+    fi
+    rm -f "$tmp_apt"
+  done
+
+  if [[ $changed_files -gt 0 ]]; then
+    local mode_tag=""
+    [[ "$DRY_RUN" == "true" ]] && mode_tag="[dry-run] "
+    echo "${mode_tag}[step:base] Configured Tsinghua TUNA (${scheme}) APT mirror in ${changed_files} file(s): ${changed_names[*]}"
+  elif [[ $already_tuna_files -gt 0 ]]; then
+    echo "[step:base] Tsinghua TUNA APT mirror already active across ${already_tuna_files} file(s)."
+  else
+    echo "[warn] Found ${#apt_files[@]} APT source file(s), but 0 matched official Debian/Ubuntu/Kali URLs (left untouched)." >&2
+  fi
+}
+
+apt_pick_pkg() {
+  local cand
+  for cand in "$@"; do
+    if apt-cache show "$cand" >/dev/null 2>&1; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # Ensures curl, ca-certificates, tar, unzip, xz exist even when a single step (--step node/python/go/rust) runs standalone!
@@ -1056,7 +1247,7 @@ install_verified_prebuilt_node24() {
   tmp_dir="$(mktemp -d)"
   curl -fsSL "${dist_base}/SHASUMS256.txt" -o "$tmp_dir/SHASUMS256.txt"
   local tarball_line tarball_name expected_sha
-  tarball_line="$(grep -E "  node-v24\.[0-9]+\.[0-9]+-linux-${node_arch}\.tar\.xz$" "$tmp_dir/SHASUMS256.txt" | head -n 1)"
+  tarball_line="$(grep -m 1 -E "  node-v24\.[0-9]+\.[0-9]+-linux-${node_arch}\.tar\.xz$" "$tmp_dir/SHASUMS256.txt" || true)"
   if [[ -z "$tarball_line" ]]; then
     rm -rf "$tmp_dir"
     echo "[ERROR] Failed to locate linux-${node_arch} tarball in ${dist_base}/SHASUMS256.txt" >&2
@@ -1137,6 +1328,9 @@ step_base() {
         exit $base_rc
       fi
     fi
+    if [[ "$MIRROR" == "cn" && "$PKG_MGR" == "apt" && "$OFFLINE_MODE" != "true" && -r /etc/ssl/certs/ca-certificates.crt && -s /etc/ssl/certs/ca-certificates.crt ]]; then
+      configure_pkg_cn_mirror
+    fi
   fi
 
   if [[ "$INIT_SYSTEM" != "systemd" ]]; then
@@ -1196,12 +1390,28 @@ step_cli() {
   local cli_rc=0
   case "$PKG_MGR" in
     apt)
-      pkg_install \
-        git git-lfs ripgrep fd-find jq rsync zip unzip xz-utils sqlite3 \
-        openssh-client dnsutils iputils-ping netcat-openbsd inotify-tools \
-        moreutils universal-ctags gawk tree file patch \
-        build-essential pkg-config cmake ninja-build \
-        libssl-dev zlib1g-dev libffi-dev libsqlite3-dev || cli_rc=$?
+      local apt_cli_pkgs=(
+        git ripgrep fd-find jq rsync zip unzip xz-utils sqlite3
+        openssh-client iputils-ping netcat-openbsd
+        gawk tree file patch
+        build-essential cmake ninja-build
+        libssl-dev zlib1g-dev libffi-dev libsqlite3-dev
+      )
+      local dns_pkg pkgconf_pkg opt_p
+      if dns_pkg="$(apt_pick_pkg bind9-dnsutils dnsutils)"; then
+        apt_cli_pkgs+=("$dns_pkg")
+      fi
+      if pkgconf_pkg="$(apt_pick_pkg pkgconf pkg-config)"; then
+        apt_cli_pkgs+=("$pkgconf_pkg")
+      fi
+      for opt_p in git-lfs inotify-tools moreutils universal-ctags; do
+        if apt_pick_pkg "$opt_p" >/dev/null 2>&1; then
+          apt_cli_pkgs+=("$opt_p")
+        else
+          echo "[info] Optional APT package '$opt_p' unavailable in repo metadata; skipping."
+        fi
+      done
+      pkg_install "${apt_cli_pkgs[@]}" || cli_rc=$?
       ;;
     dnf)
       pkg_install \
@@ -1323,10 +1533,17 @@ step_node() {
     else
       echo "[step:node] Sharing existing Linux Node ${shared_ver} at ${shared_path} (zero duplicate Node install!)."
       need_node="false"
-      if [[ "$DRY_RUN" != "true" ]] && ! command -v node >/dev/null 2>&1; then
-        mkdir -p "$HOME/.local/bin"
-        ln -sf "$shared_path" "$HOME/.local/bin/node"
-        record_manifest_entries "path:$HOME/.local/bin/node"
+      if [[ "$DRY_RUN" != "true" ]]; then
+        local shared_dir
+        shared_dir="$(dirname "$shared_path")"
+        mkdir -p "$HOME/.dsh/runtime/bin" "$HOME/.local/bin"
+        local sb
+        for sb in node npm npx corepack; do
+          if [[ -x "$shared_dir/$sb" ]]; then
+            ln -sf "$shared_dir/$sb" "$HOME/.dsh/runtime/bin/$sb"
+            [[ ! -e "$HOME/.local/bin/$sb" ]] && ln -sf "$shared_dir/$sb" "$HOME/.local/bin/$sb" && record_manifest_entries "path:$HOME/.local/bin/$sb"
+          fi
+        done
       fi
     fi
   fi
@@ -1550,22 +1767,32 @@ step_go() {
       print_nixos_guidance
       exit 1
     elif [[ -w /usr/local ]] || { [[ "$IS_NIXOS" != "true" ]] && [[ -n "$SUDO_CMD" ]]; }; then
-      local had_usr_go="false"
+      local had_usr_go="false" go_tmp
       [[ -d /usr/local/go ]] && had_usr_go="true"
-      curl -fsSL "${go_base}/${tarball}" -o "/tmp/${tarball}"
-      run_priv rm -rf /usr/local/go
-      run_priv tar -C /usr/local -xzf "/tmp/${tarball}"
-      rm -f "/tmp/${tarball}"
-      [[ "$had_usr_go" == "false" ]] && record_manifest_entries "path:/usr/local/go"
+      go_tmp="$(mktemp -d)"
+      curl -fsSL "${go_base}/${tarball}" -o "${go_tmp}/${tarball}"
+      if [[ -w /usr/local ]]; then
+        rm -rf /usr/local/go
+        tar -C /usr/local -xzf "${go_tmp}/${tarball}"
+      else
+        run_priv rm -rf /usr/local/go
+        run_priv tar -C /usr/local -xzf "${go_tmp}/${tarball}"
+      fi
+      rm -rf "$go_tmp"
+      if [[ "$had_usr_go" == "false" ]]; then
+        record_manifest_entries "path:/usr/local/go"
+      fi
     else
       # User-local fallback when /usr/local is immutable or sudo/doas is unavailable
       local user_go_parent="$HOME/.local/share/dsh-wsl-sandbox/toolchains"
       local user_go_root="${user_go_parent}/go"
+      local go_tmp
       mkdir -p "$user_go_parent"
-      curl -fsSL "${go_base}/${tarball}" -o "/tmp/${tarball}"
+      go_tmp="$(mktemp -d)"
+      curl -fsSL "${go_base}/${tarball}" -o "${go_tmp}/${tarball}"
       rm -rf "$user_go_root"
-      tar -C "$user_go_parent" -xzf "/tmp/${tarball}"
-      rm -f "/tmp/${tarball}"
+      tar -C "$user_go_parent" -xzf "${go_tmp}/${tarball}"
+      rm -rf "$go_tmp"
       go_bin_dir="${user_go_root}/bin"
       export PATH="${go_bin_dir}:$PATH"
       record_manifest_entries "path:${user_go_root}"
@@ -1590,7 +1817,9 @@ step_go() {
       record_manifest_entries "path:$HOME/.local/bin/golangci-lint"
     fi
   else
-    echo "[step:go] golangci-lint already installed: $(golangci-lint --version | head -n 1)"
+    local gl_ver
+    gl_ver="$(golangci-lint --version 2>/dev/null | sed -n '1p' || true)"
+    echo "[step:go] golangci-lint already installed: ${gl_ver}"
   fi
 }
 
@@ -1628,8 +1857,12 @@ step_rust() {
       else
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt,clippy
       fi
-      [[ "$had_rustup" == "false" ]] && record_manifest_entries "path:$HOME/.rustup"
-      [[ "$had_cargo" == "false" ]] && record_manifest_entries "path:$HOME/.cargo"
+      if [[ "$had_rustup" == "false" ]]; then
+        record_manifest_entries "path:$HOME/.rustup"
+      fi
+      if [[ "$had_cargo" == "false" ]]; then
+        record_manifest_entries "path:$HOME/.cargo"
+      fi
     fi
   else
     echo "[step:rust] Rust already installed: $(rustc --version)"
@@ -1660,7 +1893,11 @@ step_extra() {
   fi
   local extra_rc=0
   case "$PKG_MGR" in
-    apt)    pkg_install openjdk-21-jdk-headless maven gradle ruby php-cli composer || extra_rc=$? ;;
+    apt)
+      local jdk_pkg
+      jdk_pkg="$(apt_pick_pkg openjdk-21-jdk-headless default-jdk-headless || echo default-jdk-headless)"
+      pkg_install "$jdk_pkg" maven gradle ruby php-cli composer || extra_rc=$?
+      ;;
     dnf)    pkg_install java-21-openjdk-headless maven gradle ruby php-cli composer || extra_rc=$? ;;
     pacman) pkg_install jdk21-openjdk maven gradle ruby php composer || extra_rc=$? ;;
     zypper) pkg_install java-21-openjdk-headless maven gradle ruby php8 composer || extra_rc=$? ;;
@@ -1675,6 +1912,13 @@ step_extra() {
   fi
 }
 
+cleanup_provision_log() {
+  local rc=$?
+  exec 1>&3 2>&4 3>&- 4>&- 2>/dev/null || true
+  wait 2>/dev/null || true
+  return "$rc"
+}
+
 # Bounded one-shot setup log (0600 inside 0700 logs/, keeps max 5 setup logs; skipped on --dry-run)
 if [[ "$DRY_RUN" != "true" ]]; then
   PROVISION_LOG_DIR="$CONFIG_ROOT/logs"
@@ -1685,7 +1929,9 @@ if [[ "$DRY_RUN" != "true" ]]; then
   chmod 600 "$PROVISION_LOG_FILE"
   # Prune older provision-*.log files beyond the 5 most recent
   ls -1t "$PROVISION_LOG_DIR"/provision-*.log 2>/dev/null | tail -n +6 | xargs -r rm -f 2>/dev/null || true
+  exec 3>&1 4>&2
   exec > >(tee -a "$PROVISION_LOG_FILE") 2>&1
+  trap cleanup_provision_log EXIT
   echo "[log] Saving setup log to $PROVISION_LOG_FILE"
 fi
 

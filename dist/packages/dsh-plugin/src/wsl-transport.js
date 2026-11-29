@@ -199,7 +199,7 @@ export class WslTransport {
     const stderrRl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
     this.stderrRl = stderrRl;
     stderrRl.on('line', (line) => {
-      const trimmed = line.trim();
+      const trimmed = line.replace(/\0/g, '').trim();
       if (!trimmed) return;
       const wireEntry = parseRunnerWireLog(trimmed);
       if (wireEntry) {
@@ -239,7 +239,7 @@ export class WslTransport {
       rejectAll(`Failed to spawn WSL runner (${command}): ${err.message}`);
     });
 
-    child.once('exit', (code, signal) => {
+    child.once('close', (code, signal) => {
       if (!this.disposed) {
         this.options.logger?.log('warn', {
           component: 'transport',
@@ -395,7 +395,7 @@ export class WslTransport {
         if (err) {
           clearTimeout(timer);
           this.inFlight.delete(id);
-          reject(new SandboxError('RUNNER_UNAVAILABLE', `Failed writing RPC '${method}': ${err.message}`));
+          reject(new SandboxError('SANDBOX_UNAVAILABLE', `Failed writing RPC '${method}': ${err.message}`));
         }
       });
     });

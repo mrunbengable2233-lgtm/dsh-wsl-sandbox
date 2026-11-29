@@ -222,7 +222,7 @@ async function defaultCheckStagedVersion(
         settled = true;
         resolve(null);
       }
-    }, 6000);
+    }, 20000);
     timer.unref();
 
     child.stdin.on('error', () => {});
@@ -442,6 +442,21 @@ export class WslSandboxSessionManager {
       component: 'bootstrap',
       event: 'bootstrap.previewCompleted',
       message: `已完成 -DryRun 安装脚本预览（targetDistro=${this.bootstrapTargetDistro ?? 'auto'}），已解锁单次审批安装阶段`,
+      sessionId: this.sessionId,
+    });
+    return this.getBootstrapChannelState();
+  }
+
+  /** Reverts `-DryRun` preview unlock back to `1-probe` if host `tools/post-execute` reported failure before install started. */
+  revertBootstrapPreviewIfUnstarted(): BootstrapChannelState {
+    const cur = this.getBootstrapChannelState();
+    if (!cur.active || this.bootstrapPhase !== '2-previewed') return cur;
+    this.bootstrapPreviewedDryRun = false;
+    this.bootstrapPhase = '1-probe';
+    this.logger?.log('warn', {
+      component: 'bootstrap',
+      event: 'bootstrap.previewReverted',
+      message: 'Dry-Run 预览命令执行失败，已退回至步骤 1/4（需重新预览后再申请安装）',
       sessionId: this.sessionId,
     });
     return this.getBootstrapChannelState();
@@ -913,8 +928,8 @@ export function createWslSandboxTools(
     if (meta?.signal?.aborted) {
       failSandbox('REVIEW_CANCELLED', 'Tool call aborted before execution');
     }
-    const cfg = configStore.get();
     const binding = await sessionManager.ensureBound();
+    const cfg = configStore.get();
     const requestedOrSavedCwd =
       params.cwd !== undefined
         ? params.cwd
@@ -1135,7 +1150,10 @@ export function createWslSandboxTools(
         },
         render: (_args, value) => renderGenericJson(value),
       },
-      execute: async (input) => {
+      execute: async (input, meta) => {
+        if (meta?.signal?.aborted) {
+          failSandbox('CANCELLED', 'Tool execution aborted by caller');
+        }
         const binding = await sessionManager.ensureBound();
         return sessionManager.callRpc('fs.read', {
           binding,
@@ -1167,7 +1185,10 @@ export function createWslSandboxTools(
         },
         render: (_args, value) => renderGenericJson(value),
       },
-      execute: async (input) => {
+      execute: async (input, meta) => {
+        if (meta?.signal?.aborted) {
+          failSandbox('CANCELLED', 'Tool execution aborted by caller');
+        }
         const binding = await sessionManager.ensureBound();
         return sessionManager.callRpc('fs.write', {
           binding,
@@ -1199,7 +1220,10 @@ export function createWslSandboxTools(
         },
         render: (_args, value) => renderGenericJson(value),
       },
-      execute: async (input) => {
+      execute: async (input, meta) => {
+        if (meta?.signal?.aborted) {
+          failSandbox('CANCELLED', 'Tool execution aborted by caller');
+        }
         const binding = await sessionManager.ensureBound();
         return sessionManager.callRpc('fs.edit', {
           binding,

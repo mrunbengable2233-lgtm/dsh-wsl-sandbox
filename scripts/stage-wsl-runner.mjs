@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 通过纯 Node.js POSIX ustar 归档流与 `wsl.exe -d <Distro> --cd ~ -- sh -c ...`，
+ * 通过纯 Node.js POSIX ustar 归档流与 `wsl.exe -d <Distro> --cd / -e /bin/sh -c ...`，
  * 将已编译的 `dist/` Runner 与 `packages/bootstrap/provision-wsl.sh` 直接部署进
  * WSL 原生 `ext4`（`$HOME/.local/share/dsh-wsl-sandbox/runner/`）。
  *
@@ -8,7 +8,7 @@
  * 1. 零 `/mnt/c` 依赖（即使在 `[automount] enabled = false` 下也可正常部署）。
  * 2. 兼容经 WSL Manager 导入/迁移磁盘后从 Windows 资源管理器左侧栏消失的实例。
  * 3. 不在宿主机插件目录留下任何 Windows NTFS 打开句柄锁，卸载/禁用插件绝不卡死文件夹。
- * 4. 规避 Windows PowerShell 5.1 管道二进制损毁问题，且 WSL 侧仅需基础 `sh` + `tar`（无需预装 Node）。
+ * 4. 全程配合 PowerShell 7 (pwsh) 与 UTF-8 无 BOM 规范，避开旧版管道二进制损毁问题，WSL 侧仅需基础 `sh` + `tar`。
  */
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -132,19 +132,34 @@ export function buildTarBuffer(entries) {
 
 const LAUNCH_NODE_SH = [
   '#!/bin/sh',
+  'case "${HOME:-}" in',
+  '  ""|[!/]*|/mnt/*)',
+  '    PW_USER="$(id -un 2>/dev/null || true)"',
+  '    PW_HOME="$(awk -F: -v u="$PW_USER" \'$1 == u { print $6; exit }\' /etc/passwd 2>/dev/null || true)"',
+  '    if [ -z "$PW_HOME" ] && command -v getent >/dev/null 2>&1 && [ -n "$PW_USER" ]; then',
+  '      PW_HOME="$(getent passwd "$PW_USER" 2>/dev/null | awk -F: \'{ print $6; exit }\' || true)"',
+  '    fi',
+  '    case "$PW_HOME" in /*) export HOME="$PW_HOME" ;; esac',
+  '    ;;',
+  'esac',
+  'cd "$HOME" 2>/dev/null || true',
   '[ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true',
+  'unset NODE_OPTIONS',
   'NIX_USER="${USER:-${HOME##*/}}"',
   'CLEAN_PATH=""',
+  'WAS_NOGLOB=0; case "$-" in *f*) WAS_NOGLOB=1 ;; esac',
+  'set -f',
   'OLD_IFS="$IFS"; IFS=":"',
   'for p in $PATH; do',
   '  case "$p" in /mnt/*|"") ;; *) CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$p" ;; esac',
   'done',
   'IFS="$OLD_IFS"',
+  '[ "$WAS_NOGLOB" -eq 0 ] && set +f',
   'EXTRA_PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/go/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.fnm/aliases/default/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.nix-profile/bin:/etc/profiles/per-user/$NIX_USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/dsh-toolchain/shims:/opt/dsh-toolchain/bin:/usr/local/bin:/usr/bin:/bin"',
   'export PATH="$EXTRA_PATH${CLEAN_PATH:+:$CLEAN_PATH}"',
   'is_valid_node() {',
   '  c="$1"',
-  '  [ -n "$c" ] && [ -x "$c" ] || return 1',
+  '  [ -n "$c" ] && [ -x "$c" ] && [ ! -d "$c" ] || return 1',
   '  case "$c" in /mnt/*|*.exe|*.EXE) return 1 ;; esac',
   '  if command -v readlink >/dev/null 2>&1; then',
   '    rp="$(readlink -f "$c" 2>/dev/null || printf "%s" "$c")"',
@@ -160,27 +175,29 @@ const LAUNCH_NODE_SH = [
   '  if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
   'done',
   'if [ -z "$NODE_BIN" ] && [ -d "$HOME/.nvm/versions/node" ]; then',
-  '  for d in $(ls -1d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V -r 2>/dev/null || ls -1dr "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null); do',
+  '  for d in $(ls -1d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V -r 2>/dev/null || ls -1dr "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null || true); do',
   '    if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
   '  done',
   'fi',
   'if [ -z "$NODE_BIN" ]; then',
-  '  for d in $(ls -1d "$HOME"/.local/share/fnm/node-versions/v*/installation/bin "$HOME"/.fnm/node-versions/v*/installation/bin "$HOME"/.asdf/installs/nodejs/*/bin 2>/dev/null | sort -V -r 2>/dev/null || true); do',
+  '  for d in $(ls -1d "$HOME"/.local/share/fnm/node-versions/v*/installation/bin "$HOME"/.fnm/node-versions/v*/installation/bin "$HOME"/.asdf/installs/nodejs/*/bin 2>/dev/null | sort -V -r 2>/dev/null || ls -1dr "$HOME"/.local/share/fnm/node-versions/v*/installation/bin "$HOME"/.fnm/node-versions/v*/installation/bin "$HOME"/.asdf/installs/nodejs/*/bin 2>/dev/null || true); do',
   '    if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
   '  done',
   'fi',
   'if [ -z "$NODE_BIN" ]; then',
+  '  WAS_NOGLOB=0; case "$-" in *f*) WAS_NOGLOB=1 ;; esac',
+  '  set -f',
   '  OLD_IFS="$IFS"; IFS=":"',
   '  for d in $PATH; do',
   '    if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
   '  done',
   '  IFS="$OLD_IFS"',
+  '  [ "$WAS_NOGLOB" -eq 0 ] && set +f',
   'fi',
   'if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then',
   '  echo "[dsh-wsl-sandbox] No Linux Node.js (>=20 / 22 / 24 LTS) found inside WSL. Run provision-wsl.sh --step node to install or link a shared Node runtime." >&2',
   '  exit 127',
   'fi',
-  'unset NODE_OPTIONS',
   'exec "$NODE_BIN" "$@"',
 ].join('\n') + '\n';
 
@@ -280,10 +297,22 @@ function buildStageInvocation(options) {
   const stageScript = [
     'set -eu',
     'umask 077',
-    'case "${HOME:-}" in ""|/mnt/*) PW_HOME="$(awk -F: -v u="$(id -un)" \'$1 == u { print $6; exit }\' /etc/passwd 2>/dev/null || true)"; [ -n "$PW_HOME" ] && export HOME="$PW_HOME" ;; esac',
-    'case "${HOME:-}" in ""|/mnt/*) echo "[SECURITY] Refusing WSL staging into missing or Windows /mnt HOME: ${HOME:-}" >&2; exit 2 ;; esac',
-    'HOME_FS="$(df -PT "$HOME" 2>/dev/null | awk \'NR==2 { print $2 }\' || true)"',
-    'case "$HOME_FS" in 9p|drvfs|cifs|smb*) echo "[SECURITY] Refusing WSL staging into non-native Windows filesystem ($HOME_FS): $HOME" >&2; exit 2 ;; esac',
+    'detect_fs() {',
+    '  p="$1"',
+    '  t=""',
+    '  if command -v stat >/dev/null 2>&1; then',
+    '    t="$(stat -f -c \'%T\' "$p" 2>/dev/null || true)"',
+    '    case "$t" in ext*|btrfs|xfs|zfs|f2fs|overlay|tmpfs|9p|v9fs|drvfs|cifs|smb*) printf "%s" "$t"; return 0 ;; esac',
+    '  fi',
+    '  if command -v df >/dev/null 2>&1; then',
+    '    t="$(df -PT "$p" 2>/dev/null | awk \'NR==2 { print $2 }\' || true)"',
+    '  fi',
+    '  printf "%s" "$t"',
+    '}',
+    'case "${HOME:-}" in ""|[!/]*|/mnt/*) PW_USER="$(id -un 2>/dev/null || true)"; PW_HOME="$(awk -F: -v u="$PW_USER" \'$1 == u { print $6; exit }\' /etc/passwd 2>/dev/null || true)"; case "$PW_HOME" in /*) export HOME="$PW_HOME" ;; esac ;; esac',
+    'case "${HOME:-}" in ""|[!/]*|/mnt/*) echo "[SECURITY] Refusing WSL staging into missing, relative, or Windows /mnt HOME: ${HOME:-}" >&2; exit 2 ;; esac',
+    'HOME_FS="$(detect_fs "$HOME")"',
+    'case "$HOME_FS" in 9p|v9fs|drvfs|cifs|smb*) echo "[SECURITY] Refusing WSL staging into non-native Windows filesystem ($HOME_FS): $HOME" >&2; exit 2 ;; esac',
     'cd "$HOME" 2>/dev/null || { echo "[SECURITY] Cannot cd to Linux HOME: $HOME" >&2; exit 2; }',
     `SUBDIR=${posixSingleQuote(targetSubdir)}`,
     'TARGET="$HOME/$SUBDIR"',
@@ -291,8 +320,8 @@ function buildStageInvocation(options) {
     'PARENT="$(dirname "$TARGET")"',
     'mkdir -p "$PARENT"',
     'chmod 700 "$PARENT" 2>/dev/null || true',
-    'PARENT_FS="$(df -PT "$PARENT" 2>/dev/null | awk \'NR==2 { print $2 }\' || true)"',
-    'case "$PARENT_FS" in 9p|drvfs|cifs|smb*) echo "[SECURITY] Refusing staging target on non-native Windows filesystem ($PARENT_FS): $PARENT" >&2; exit 2 ;; esac',
+    'PARENT_FS="$(detect_fs "$PARENT")"',
+    'case "$PARENT_FS" in 9p|v9fs|drvfs|cifs|smb*) echo "[SECURITY] Refusing staging target on non-native Windows filesystem ($PARENT_FS): $PARENT" >&2; exit 2 ;; esac',
     'TMP_DIR="$TARGET.tmp.$$"',
     'OLD_DIR="$TARGET.old.$$"',
     'rm -rf "$TMP_DIR" "$OLD_DIR"',
@@ -305,13 +334,16 @@ function buildStageInvocation(options) {
     'for helper in launch-node.sh run-doctor.sh; do if [ -f "$TMP_DIR/$helper" ]; then chmod 755 "$TMP_DIR/$helper" 2>/dev/null || true; fi; done',
     'if [ -d "$TARGET" ]; then mv "$TARGET" "$OLD_DIR"; fi',
     'if ! mv "$TMP_DIR" "$TARGET"; then if [ -d "$OLD_DIR" ] && [ ! -e "$TARGET" ]; then mv "$OLD_DIR" "$TARGET" || true; fi; rm -rf "$TMP_DIR" || true; exit 1; fi',
-    'if [ -d "$OLD_DIR" ]; then chmod -R u+w "$OLD_DIR" 2>/dev/null || true; rm -rf "$OLD_DIR"; fi',
+    'if [ -d "$OLD_DIR" ]; then chmod -R u+rwX "$OLD_DIR" 2>/dev/null || true; rm -rf "$OLD_DIR"; fi',
     'printf "%s\\n" "$TARGET"',
   ].join('\n') + '\n';
 
   const b64 = Buffer.from(stageScript, 'utf8').toString('base64');
   const bootstrapCmd =
     'export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; ' +
+    'command -v base64 >/dev/null 2>&1 || exit 126; ' +
+    'printf %s YQ== | base64 -d >/dev/null 2>&1 || exit 126; ' +
+    `printf %s ${b64} | base64 -d >/dev/null 2>&1 || exit 126; ` +
     `exec 3<&0; printf %s ${b64} | base64 -d | /bin/sh`;
 
   const args = ['-d', distro, '--cd', '/'];
@@ -359,6 +391,31 @@ function assertAllowedHostWslSpawn(wslExecutable) {
   }
 }
 
+function cleanWslChildEnv() {
+  const env = { ...process.env };
+  delete env.WSLENV;
+  return env;
+}
+
+function decodeWslBuffer(buf) {
+  if (typeof buf === 'string') {
+    return buf.replace(/^\uFEFF/, '').replace(/\0/g, '');
+  }
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return '';
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString('utf16le').replace(/\0/g, '');
+  }
+  let zeroCount = 0;
+  const sampleLen = Math.min(buf.length, 256);
+  for (let i = 1; i < sampleLen; i += 2) {
+    if (buf[i] === 0) zeroCount++;
+  }
+  if (sampleLen >= 4 && zeroCount > sampleLen / 4) {
+    return buf.toString('utf16le').replace(/^\uFEFF/, '').replace(/\0/g, '');
+  }
+  return buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\0/g, '');
+}
+
 export function stageRunnerIntoWsl(options) {
   const plan = buildStageInvocation(options);
   if (plan.dryRun) {
@@ -371,19 +428,23 @@ export function stageRunnerIntoWsl(options) {
     maxBuffer: 16 * 1024 * 1024,
     timeout: 60_000,
     windowsHide: true,
+    env: cleanWslChildEnv(),
   });
 
   if (res.error) {
     throw res.error;
   }
   if (res.status !== 0) {
-    const errOut = Buffer.isBuffer(res.stderr) ? res.stderr.toString('utf8') : String(res.stderr ?? '');
+    const errOut = decodeWslBuffer(res.stderr);
     throw new Error(`Failed to stage runner into WSL distro '${plan.distro}' (exit ${res.status}): ${errOut.trim()}`);
   }
-  const stagedRoot = (Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : String(res.stdout ?? ''))
+  const stagedRoot = decodeWslBuffer(res.stdout)
     .trim()
     .split(/\r?\n/)
     .pop() || '';
+  if (!stagedRoot.startsWith('/') || stagedRoot.startsWith('/mnt/')) {
+    throw new Error(`Refusing invalid or Windows-mounted stagedRoot returned by '${plan.distro}': ${stagedRoot}`);
+  }
   return formatResult(plan, stagedRoot);
 }
 
@@ -399,6 +460,7 @@ export async function stageRunnerIntoWslAsync(options) {
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
       windowsHide: true,
+      env: cleanWslChildEnv(),
     });
 
     const stdoutChunks = [];
@@ -428,11 +490,15 @@ export async function stageRunnerIntoWslAsync(options) {
       settled = true;
       clearTimeout(timer);
       if (code !== 0) {
-        const errOut = Buffer.concat(stderrChunks).toString('utf8').trim();
+        const errOut = decodeWslBuffer(Buffer.concat(stderrChunks)).trim();
         reject(new Error(`Failed to stage runner into WSL distro '${plan.distro}' (exit ${code}): ${errOut}`));
         return;
       }
-      const stagedRoot = Buffer.concat(stdoutChunks).toString('utf8').trim().split(/\r?\n/).pop() || '';
+      const stagedRoot = decodeWslBuffer(Buffer.concat(stdoutChunks)).trim().split(/\r?\n/).pop() || '';
+      if (!stagedRoot.startsWith('/') || stagedRoot.startsWith('/mnt/')) {
+        reject(new Error(`Refusing invalid or Windows-mounted stagedRoot returned by '${plan.distro}': ${stagedRoot}`));
+        return;
+      }
       resolve(formatResult(plan, stagedRoot));
     });
 

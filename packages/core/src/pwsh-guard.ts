@@ -126,8 +126,6 @@ const L0_DESTRUCTIVE_PATTERNS: ReadonlyArray<{ re: RegExp; reason: string }> = [
 ];
 
 const L3_APPROVAL_PATTERNS: ReadonlyArray<{ re: RegExp; reason: string; physical?: boolean; blockSessionPrefix?: boolean }> = [
-  // Sandbox bypass attempt: calling wsl.exe / bash.exe from host pwsh instead of wsl_bash
-  { re: /\b(?:wsl|wsl\.exe|bash\.exe)\b/i, reason: 'Invoking wsl.exe/bash.exe from Windows host bypasses the WSL sandbox; use wsl_bash or approve explicitly', blockSessionPrefix: true },
   // Host Windows directory creation, file moving, renaming, bulk copying, or NTFS junction/symlink creation
   {
     re: /(?:^|[\s;|&(])(?:mkdir|md|new-item|ni)\b/i,
@@ -164,8 +162,6 @@ const L3_APPROVAL_PATTERNS: ReadonlyArray<{ re: RegExp; reason: string; physical
   { re: /\bbitsadmin(?:\.exe)?\b[^\n;|&]*\/transfer\b/i, reason: 'bitsadmin /transfer download requires approval', blockSessionPrefix: true },
   // Physical hardware, USBIP, phone Bootloader/ADB/Fastboot/EDL & Windows driver/NIC mutating operations (mandatory manual allow-once!)
   { re: /\busbipd(?:\.exe)?\b[^\n;|&]*\b(?:bind|unbind|attach|detach)\b/i, reason: 'Physical USBIP device bind/attach/detach requires manual single-shot approval', physical: true },
-  { re: /\bfastboot(?:\.exe)?\b(?![^\n;|&]*\b(?:devices|--version|-V|--help|help)\b)/i, reason: 'Phone Bootloader / fastboot device operation requires manual single-shot approval', physical: true },
-  { re: /\badb(?:\.exe)?\b[^\n;|&]*\b(?:reboot|sideload|install|uninstall|push|root|unroot|remount|disable-verity|enable-verity|shell|backup|restore)\b/i, reason: 'Phone ADB mutating/reboot/flashing operation requires manual single-shot approval', physical: true },
   { re: /\b(?:esptool(?:\.exe|\.py)?|openocd(?:\.exe)?|avrdude(?:\.exe)?|dfu-util(?:\.exe)?|st-flash(?:\.exe)?|odin\d*(?:\.exe)?|heimdall(?:\.exe)?|qdl(?:\.exe)?|edl(?:\.exe|\.py)?|mtk(?:\.exe|\.py)?|spflashtool(?:\.exe)?|miflash(?:\.exe)?)\b/i, reason: 'Host physical hardware / firmware / Bootloader flashing tool requires manual single-shot approval', physical: true },
   { re: /\bpnputil(?:\.exe)?\b[^\n;|&]*(?:\/(?:add-driver|delete-driver|install|enable-device|disable-device|restart-device|remove-device|scan-devices)\b|\s-[adi]\b)/i, reason: 'Windows PnP driver installation or device state mutation (pnputil) requires manual single-shot approval', physical: true },
   { re: /\b(?:devcon(?:\.exe)?\b[^\n;|&]*\b(?:install|update|updateni|remove|enable|disable|restart|dp_add|dp_delete)\b|zadig(?:\.exe)?\b|wdi-simple(?:\.exe)?\b|infdefaultinstall(?:\.exe)?\b)/i, reason: 'Windows USB/WinUSB/device driver mutation tool requires manual single-shot approval', physical: true },
@@ -843,8 +839,142 @@ function isProtectedRegistryTarget(val: string): boolean {
   return /^(?:hklm|hkcu|hkcr|hku|hkcc):|^registry::|\\lxss(?:\\|$)/i.test(val);
 }
 
+const WSL_DESTRUCTIVE_FLAGS = new Set([
+  '--import',
+  '--import-in-place',
+  '--unregister',
+  '--shutdown',
+  '--set-default',
+  '-s',
+  '--terminate',
+  '-t',
+  '--mount',
+  '--unmount',
+  '--export',
+  '--manage',
+]);
+
+const WSL_VALUE_FLAGS = new Set(['-d', '--distribution', '-u', '--user', '--cd', '--shell-type']);
+const ADB_VALUE_FLAGS = new Set(['-s', '-t', '-h', '-p', '-l']);
+const ADB_MUTATING_SUBCMDS = new Set([
+  'reboot', 'sideload', 'install', 'uninstall', 'push', 'root', 'unroot',
+  'remount', 'disable-verity', 'enable-verity', 'shell', 'backup', 'restore',
+]);
+const FASTBOOT_READONLY_SUBCMDS = new Set(['devices', '--version', '-v', 'help', '--help', 'getvar']);
+
+function buildNonProseCmdText(bin0: string, tokens: readonly PwshToken[]): string {
+  if (tokens.length === 0) return '';
+  return [
+    tokens[0]!.text,
+    ...tokens.slice(1).map((t, idx) => {
+      if (isPwshTextOrSearchArg(bin0, tokens, idx + 1)) return '""';
+      if (!t.quoted) return t.text;
+      // Preserve single identifier/flag/tool-name quoted tokens (e.g. "diskpart", "--unregister", "flash")
+      // so quoted arguments cannot hide dangerous flags/subcommands, while masking multi-word prose.
+      if (!/[\s;|&`$(){}]/.test(t.text) && t.text.length > 0 && t.text.length <= 128) {
+        return t.text;
+      }
+      return '""';
+    }),
+  ].join(' ');
+}
+
+function inspectPwshSpecialCommands(
+  bin0: string,
+  tokens: readonly PwshToken[],
+  escalate: (decision: 'ask' | 'deny', risk: 'elevated' | 'high' | 'critical', reason: string, blockPrefix?: boolean) => void,
+  markPhysical: () => void,
+): void {
+  const args = tokens.slice(1).map((t) => t.text);
+
+  if (bin0 === 'wsl' || bin0 === 'wsl.exe' || bin0 === 'bash.exe') {
+    escalate('ask', 'high', 'Invoking wsl.exe/bash.exe from Windows host bypasses the WSL sandbox; use wsl_bash or approve explicitly', true);
+    if (bin0 !== 'bash.exe') {
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]!.trim();
+        const low = a.toLowerCase();
+        if (low === '--' || low === '-e' || low === '--exec') break;
+        if (WSL_DESTRUCTIVE_FLAGS.has(low) || low.startsWith('--import=') || low.startsWith('--unregister=') || low.startsWith('--terminate=') || low.startsWith('--export=') || low.startsWith('--manage=') || low.startsWith('--set-default=')) {
+          escalate('deny', 'critical', 'Managing/destroying WSL distributions from model tools is forbidden', true);
+        }
+        if (low === '--user=root' || ((low === '-u' || low === '--user') && args[i + 1]?.trim().toLowerCase() === 'root')) {
+          escalate('deny', 'critical', 'Spawning root shell in WSL via wsl.exe is forbidden', true);
+        }
+        if (WSL_VALUE_FLAGS.has(low) && i + 1 < args.length) {
+          i++;
+        }
+      }
+    }
+    return;
+  }
+
+  if (bin0 === 'fastboot' || bin0 === 'fastboot.exe') {
+    let sub = '';
+    let hasHelpOrVer = false;
+    for (let i = 0; i < args.length; i++) {
+      const low = args[i]!.trim().toLowerCase();
+      if (low === '-v' || low === '--version' || low === '-h' || low === '--help') {
+        hasHelpOrVer = true;
+        continue;
+      }
+      if ((low === '-s' || low === '-i' || low === '-c' || low === '--slot' || low === '--set-active') && i + 1 < args.length) {
+        i++;
+        continue;
+      }
+      if (low.startsWith('-')) continue;
+      sub = low;
+      break;
+    }
+    const safeFastboot = (sub && FASTBOOT_READONLY_SUBCMDS.has(sub)) || (!sub && hasHelpOrVer);
+    if (!safeFastboot) {
+      markPhysical();
+      escalate('ask', 'high', 'Phone Bootloader / fastboot device operation requires manual single-shot approval', true);
+    }
+    return;
+  }
+
+  if (bin0 === 'adb' || bin0 === 'adb.exe') {
+    let sub = '';
+    for (let i = 0; i < args.length; i++) {
+      const low = args[i]!.trim().toLowerCase();
+      if (ADB_VALUE_FLAGS.has(low) && i + 1 < args.length) {
+        i++;
+        continue;
+      }
+      if (low.startsWith('-')) continue;
+      sub = low;
+      break;
+    }
+    if (sub && ADB_MUTATING_SUBCMDS.has(sub)) {
+      markPhysical();
+      escalate('ask', 'high', 'Phone ADB mutating/reboot/flashing operation requires manual single-shot approval', true);
+    }
+    return;
+  }
+
+  if (bin0 === 'start-process' || bin0 === 'saps' || bin0 === 'start') {
+    const joinedArgs = args.join(' ');
+    for (const rawArg of args) {
+      if (rawArg.startsWith('-')) continue;
+      const baseTarget = basenameWin(stripOuterPwshQuotes(rawArg)).toLowerCase();
+      if (baseTarget === 'cmd' || baseTarget === 'cmd.exe') {
+        escalate('deny', 'critical', L0_SINGLE_SHELL_AND_DIALECT_RULES[0]!.reason, true);
+      } else if (PWSH_BINARIES.has(baseTarget)) {
+        escalate('deny', 'critical', `Single-shell purity violation: spawning nested ${baseTarget} via ${bin0} is forbidden`, true);
+      } else if (baseTarget === 'diskpart' || baseTarget === 'format.com' || baseTarget === 'bcdedit' || baseTarget === 'bcdedit.exe') {
+        escalate('deny', 'critical', 'Low-level disk/boot manipulation tool is forbidden', true);
+      } else if (baseTarget === 'wsl' || baseTarget === 'wsl.exe' || baseTarget === 'bash.exe') {
+        escalate('ask', 'high', 'Invoking wsl.exe/bash.exe from Windows host bypasses the WSL sandbox; use wsl_bash or approve explicitly', true);
+        if (/(?:--import|--unregister|--shutdown|--set-default|--terminate|--mount|--export|--manage|-t\b|-s\b|--user=root|(?:^|\s)(?:-u|--user)\s+root\b)/i.test(joinedArgs)) {
+          escalate('deny', 'critical', 'Managing/destroying WSL distributions from model tools is forbidden', true);
+        }
+      }
+    }
+  }
+}
+
 function extractPwshCliInnerPayload(tokens: readonly PwshToken[]): {
-  kind: 'encoded' | 'command' | 'file-stdin' | 'none';
+  kind: 'encoded' | 'command' | 'file' | 'file-stdin' | 'none';
   payload?: string;
 } {
   for (let i = 1; i < tokens.length; i++) {
@@ -865,8 +995,7 @@ function extractPwshCliInnerPayload(tokens: readonly PwshToken[]): {
     if (fileMatch) {
       const val = fileMatch[1] ? fileMatch[1] : tokens[i + 1]?.text;
       if (val === '-') return { kind: 'file-stdin' };
-      if (!fileMatch[1]) i++;
-      continue;
+      return { kind: 'file', payload: val };
     }
     const valFlagMatch = t.match(PWSH_VALUE_FLAG_RE);
     if (valFlagMatch) {
@@ -886,7 +1015,7 @@ function extractPwshCliInnerPayload(tokens: readonly PwshToken[]): {
 }
 
 function extractAstPwshCliInnerPayload(elements: readonly SystemPwshCommandElement[]): {
-  kind: 'encoded' | 'command' | 'file-stdin' | 'none';
+  kind: 'encoded' | 'command' | 'file' | 'file-stdin' | 'none';
   payload?: string;
 } {
   for (let i = 1; i < elements.length; i++) {
@@ -909,8 +1038,7 @@ function extractAstPwshCliInnerPayload(elements: readonly SystemPwshCommandEleme
       if (PWSH_FILE_FLAG_RE.test(pFlag)) {
         const val = el.argumentValue ?? el.argumentText ?? elements[i + 1]?.value ?? elements[i + 1]?.text;
         if (val?.trim() === '-') return { kind: 'file-stdin' };
-        if (!el.argumentValue && !el.argumentText) i++;
-        continue;
+        return { kind: 'file', payload: val ?? undefined };
       }
       if (PWSH_VALUE_FLAG_RE.test(pFlag)) {
         if (!el.argumentValue && !el.argumentText) i++;
@@ -939,8 +1067,7 @@ function extractAstPwshCliInnerPayload(elements: readonly SystemPwshCommandEleme
     if (fileMatch) {
       const val = fileMatch[1] ? fileMatch[1] : elements[i + 1]?.value ?? elements[i + 1]?.text;
       if (val?.trim() === '-') return { kind: 'file-stdin' };
-      if (!fileMatch[1]) i++;
-      continue;
+      return { kind: 'file', payload: val ?? undefined };
     }
     const valMatch = txt.match(PWSH_VALUE_FLAG_RE);
     if (valMatch) {
@@ -1061,8 +1188,8 @@ export function evaluatePwshCommand(command: string): GuardEvaluation {
     const headText = tokens[0]?.text ?? '';
     const bin0 = basenameWin(headText).toLowerCase();
 
-    // Detect dynamic invocation (`& $var`, `& (...)`, `. $var`, `& { ... }`)
-    if (parsed.invocationOp && tokens[0] && !tokens[0].quoted && /^[$({]/.test(tokens[0].raw)) {
+    // Detect dynamic invocation (`& $var`, `& (...)`, `. $var`, `& { ... }`, `& "$dir\..."`)
+    if (parsed.invocationOp && tokens[0] && (/^[$({]/.test(tokens[0].raw) || (tokens[0].quoted && tokens[0].raw.startsWith('"') && /\$[A-Za-z_(]/.test(tokens[0].text)))) {
       escalate(
         'ask',
         'high',
@@ -1231,11 +1358,12 @@ export function evaluatePwshCommand(command: string): GuardEvaluation {
       }
     }
 
-    // Reconstruct unmasked head + unquoted args so `& "Format-Volume" -DriveLetter C` is still evaluated
-    const headPlusUnquoted =
-      tokens.length > 0
-        ? [tokens[0]!.text, ...tokens.slice(1).map((t) => (t.quoted ? '""' : t.text))].join(' ')
-        : '';
+    inspectPwshSpecialCommands(bin0, tokens, escalate, () => {
+      touchesPhysicalDevice = true;
+    });
+
+    // Reconstruct unmasked head + non-prose args so `& "Format-Volume"` / `Start-Process "diskpart"` is still evaluated
+    const headPlusUnquoted = buildNonProseCmdText(bin0, tokens);
 
     // 8. Check L0 Hard Deny rules on masked script and head+unquoted invocation
     evaluateStringAgainstRules(masked, L0_DESTRUCTIVE_PATTERNS, (rule) => {
@@ -1477,9 +1605,18 @@ export async function evaluatePwshCommandWithSystemAst(
   let sawPwshCmdletCount = 0;
   for (let cmdIdx = 0; cmdIdx < ast.commands.length; cmdIdx++) {
     const cmd = ast.commands[cmdIdx]!;
-    const { unquotedText, argv, argValues } = reconstructAstCommandStrings(cmd);
+    const { unquotedText: rawUnquotedText, argv, argValues } = reconstructAstCommandStrings(cmd);
     const headRaw = argv[0] ?? '';
-    const bin0 = basenameWin(headRaw).toLowerCase();
+    const bin0 = basenameWin(stripOuterPwshQuotes(headRaw)).toLowerCase();
+
+    if (cmd.elements[0]?.kind === 'ExpandableStringExpressionAst') {
+      escalate(
+        'ask',
+        'high',
+        'Dynamic PowerShell command invocation (& "$var\\...") requires single-shot approval',
+        true,
+      );
+    }
 
     if (PWSH_BINARIES.has(bin0)) {
       sawPwshCmdletCount++;
@@ -1574,12 +1711,15 @@ export async function evaluatePwshCommandWithSystemAst(
       }
     }
 
-    // Check UNC paths & protected `.wslconfig` / `wsl.conf` / `fstab` on AST arguments
     const pseudoTokens: PwshToken[] = argValues.map((av) => ({
       text: av.text,
       raw: av.text,
       quoted: av.quoted,
     }));
+    const unquotedText = buildNonProseCmdText(bin0, pseudoTokens) || rawUnquotedText;
+    inspectPwshSpecialCommands(bin0, pseudoTokens, escalate, () => {
+      touchesPhysicalDevice = true;
+    });
     const hasRedirs = (cmd.redirections?.length ?? 0) > 0 || ast.redirections.length > 0;
     const isFileOp =
       FILE_CONFIG_CMDS.has(bin0) ||

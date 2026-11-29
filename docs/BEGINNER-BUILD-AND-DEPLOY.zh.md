@@ -188,15 +188,15 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 任选**图形界面**或**命令行**其中一种：
 
 - **方法 1：DSH 桌面版（图形界面导入，最适合小白）**
-  打开 **DSH Desktop** -> 左下角 **设置（Settings） -> 插件（Plugins）** -> 导入本地插件 -> 选择 **`dsh-wsl-sandbox-0.3.0.tgz`** 压缩包（或直接选 `D:\Plugins\dsh-wsl-sandbox` 文件夹），启用即可。
+  打开 **DSH Desktop** -> 左下角 **设置（Settings） -> 插件（Plugins）** -> 导入本地插件 -> 选择 **`dsh-wsl-sandbox-0.4.0.tgz`** 压缩包（或直接选 `D:\Plugins\dsh-wsl-sandbox` 文件夹），启用即可。
 
 - **方法 2：DSH 命令行一键添加**
   ```powershell
   # 如果你用 DSH 桌面版：
-  dsh plugin --profile desktop add .\dsh-wsl-sandbox-0.3.0.tgz
+  dsh plugin --profile desktop add .\dsh-wsl-sandbox-0.4.0.tgz
 
   # 如果你用 DSH 网页版 / CLI：
-  dsh plugin --profile web add .\dsh-wsl-sandbox-0.3.0.tgz
+  dsh plugin --profile web add .\dsh-wsl-sandbox-0.4.0.tgz
   ```
 
 ### 第 3 步：确认插件已经生效
@@ -254,14 +254,14 @@ node --test
 ```bash
 npm pack
 ```
-当前目录下就会生成 **`dsh-wsl-sandbox-0.3.0.tgz`**。
+当前目录下就会生成 **`dsh-wsl-sandbox-0.4.0.tgz`**。
 
 ---
 
 ## 六、新手常见报错与排坑速查表（FAQ）
 
 ### Q1：为什么以前有人反馈 `node test` 跑不起来？现在修好了吗？
-**在 `v0.2.0+`（当前 `v0.3.0`）中已彻底修好！** 之前跑不起来是因为：
+**在 `v0.2.0+`（当前 `v0.4.0`）中已彻底修好！** 之前跑不起来是因为：
 1. 有人直接敲 `node test`（少写了 `--`），旧版根目录没有 `test.js` 入口文件；
 2. 旧版 `package.json` 打包配置漏了 `tests/` 目录，或没跑 `npm run build` 直接跑单测导致缺 `client.js` / `dist/`；
 3. 在纯 Windows 命令行下跑 Linux 专属的 `bwrap` 内核测试未自动标记跳过。

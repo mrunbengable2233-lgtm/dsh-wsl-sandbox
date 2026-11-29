@@ -60,14 +60,14 @@ const SIMPLE_WRAPPERS = new Set([
 ]);
 
 const WRAPPER_VALUE_FLAGS                                                = {
-  sudo: new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U']),
+  sudo: new Set(['-u', '--user', '-g', '--group', '-C', '--close-from', '-D', '--chdir', '-h', '--host', '-p', '--prompt', '-r', '--role', '-t', '--type', '-U', '--other-user']),
   doas: new Set(['-u', '-C']),
-  nice: new Set(['-n']),
-  ionice: new Set(['-c', '-n', '-p']),
-  stdbuf: new Set(['-i', '-o', '-e']),
-  runuser: new Set(['-u', '-g', '-s', '-c']),
+  nice: new Set(['-n', '--adjustment']),
+  ionice: new Set(['-c', '--class', '-n', '--classdata', '-p', '--pid']),
+  stdbuf: new Set(['-i', '--input', '-o', '--output', '-e', '--error']),
+  runuser: new Set(['-u', '--user', '-g', '--group', '-s', '--shell', '-c', '--command', '--session-command']),
   timeout: new Set(['-k', '-s', '--kill-after', '--signal']),
-  xargs: new Set(['-n', '-L', '-P', '-I', '-d', '-E', '-s', '-a', '--arg-file']),
+  xargs: new Set(['-n', '--max-args', '-L', '--max-lines', '-P', '--max-procs', '-I', '--replace', '-d', '--delimiter', '-E', '--eof', '-s', '--max-chars', '-a', '--arg-file']),
 };
 
 const POWER_TOOLS = new Set(['shutdown', 'poweroff', 'reboot', 'halt']);
@@ -168,7 +168,7 @@ export function isBannedPrefix(prefix                   )          {
  
 
 function normalizeIfs(script        )         {
-  return script.replace(/\$\{IFS\}|\$IFS\b/g, ' ');
+  return script.replace(/\$\{IFS(?::[^}]*)?\}|\$IFS\b/g, ' ');
 }
 
 function decodeAnsiCEscape(content        )         {
@@ -273,6 +273,8 @@ function stripContinuationsAndExtractHeredocs(rawScript        )
     }
 
     let outLine = '';
+    const parenKinds                           = [];
+    const inArith = ()          => parenKinds.includes('arith');
     for (let i = 0; i < line.length; i++) {
       const ch = line[i] ;
       const next = line[i + 1] ?? '';
@@ -346,6 +348,37 @@ function stripContinuationsAndExtractHeredocs(rawScript        )
       if (ch === '"') {
         inDouble = true;
         outLine += ch;
+        continue;
+      }
+
+      // Track $(( ... )) and (( ... )) arithmetic expressions so `<<` bit-shift is NOT misparsed as heredoc!
+      if (ch === '$' && next === '(' && line[i + 2] === '(') {
+        parenKinds.push('arith', 'arith');
+        outLine += '$((';
+        i += 2;
+        continue;
+      }
+      if (ch === '(' && next === '(' && (i === 0 || /[\s;|&]/.test(line[i - 1] ))) {
+        parenKinds.push('arith', 'arith');
+        outLine += '((';
+        i += 1;
+        continue;
+      }
+      if (ch === '(') {
+        parenKinds.push(inArith() ? 'arith' : 'other');
+        outLine += ch;
+        continue;
+      }
+      if (ch === ')') {
+        parenKinds.pop();
+        outLine += ch;
+        continue;
+      }
+
+      // Inside $(( ... )) arithmetic context, `<<` is always bitwise left shift, never heredoc
+      if (inArith() && ch === '<' && next === '<') {
+        outLine += '<<';
+        i += 1;
         continue;
       }
 
@@ -1023,6 +1056,14 @@ function findGitSubcommandIndex(args                   )         {
       i++;
       break;
     }
+    if (a === '-c') {
+      i += 2;
+      continue;
+    }
+    if (a.startsWith('-c') && a.length > 2) {
+      i++;
+      continue;
+    }
     if (GIT_GLOBAL_VALUE_FLAGS.has(a)) {
       i += 2;
       continue;
@@ -1129,6 +1170,7 @@ function extractInlineInterpreterCode(cmd        , args                   )     
                                    
                                  
                         
+                                               
                                                  
                                                                     
                                                                     
@@ -1226,7 +1268,7 @@ export function evaluateBashCommand(command        , ctx                  )     
     if (BLOCK_DEV_RE.test(resolved)) {
       escalate('deny', 'critical', `Raw block device target is forbidden: ${resolved}`, true);
     }
-    if (WIN_DRIVE_MNT_RE.test(resolved) || resolved === '/mnt') {
+    if (ctx.mode !== 'host-posix' && (WIN_DRIVE_MNT_RE.test(resolved) || resolved === '/mnt')) {
       escalate('deny', 'critical', `Direct Windows drive (/mnt) access from WSL sandbox is forbidden: ${resolved}`, true);
     }
     for (const sysPrefix of SYSTEM_PROTECTED_PREFIXES) {
@@ -1239,6 +1281,10 @@ export function evaluateBashCommand(command        , ctx                  )     
       !resolved.startsWith('/tmp/') &&
       resolved !== '/tmp' &&
       resolved !== '/dev/null' &&
+      resolved !== '/dev/stdin' &&
+      resolved !== '/dev/stdout' &&
+      resolved !== '/dev/stderr' &&
+      !resolved.startsWith('/dev/fd/') &&
       !resolved.startsWith('/shares/') &&
       !isPathInside(ctx.workspaceRoot, resolved)
     ) {
@@ -1315,6 +1361,10 @@ export function evaluateBashCommand(command        , ctx                  )     
           i++;
           break;
         }
+        if (f.includes('=')) {
+          i++;
+          continue;
+        }
         i += valFlags.has(f) ? 2 : 1;
       }
       if (i < args.length) i++;
@@ -1342,10 +1392,15 @@ export function evaluateBashCommand(command        , ctx                  )     
       return;
     }
 
-    // Recursive wrapper peeling: nested shells (`bash -c "..."`, `sh -lc "..."`, `busybox <applet> ...`)
+    // Recursive wrapper peeling: nested shells (`bash -c "..."`, `bash -o pipefail -c "..."`, `sh -- ...`, `busybox <applet> ...`)
     if (SHELL_BINARIES.has(cmd)) {
       for (let i = 0; i < args.length; i++) {
         const a = args[i] ;
+        if (a === '--') break;
+        if (a === '-o' || a === '+o') {
+          i++;
+          continue;
+        }
         if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(a) && i + 1 < args.length) {
           inspectScript(args[i + 1] , depth + 1);
           return;
@@ -1397,7 +1452,7 @@ export function evaluateBashCommand(command        , ctx                  )     
     unwrappedCommands.push([...tokens]);
 
     // L0: Block invoking Windows host interop binaries from inside WSL sandbox (Single-Shell Purity)
-    if (WSL_INTEROP_BINARIES.has(cmd.toLowerCase())) {
+    if (ctx.mode !== 'host-posix' && WSL_INTEROP_BINARIES.has(cmd.toLowerCase())) {
       escalate('deny', 'critical', `Single-shell purity violation: invoking Windows host executable (${cmd}) inside wsl_bash is forbidden`, true);
     }
 
@@ -1421,7 +1476,14 @@ export function evaluateBashCommand(command        , ctx                  )     
         true,
       );
     }
-    if (args.some((a) => /^\$env:[A-Za-z_]/i.test(a) || /^%[A-Za-z_][A-Za-z0-9_]*%$/.test(a))) {
+    if (
+      ctx.mode !== 'host-posix' &&
+      args.some(
+        (a, argIdx) =>
+          (cmd === 'echo' || cmd === 'printf' || !isBashTextOrPatternArg(cmd, args, argIdx)) &&
+          (/^\$env:[A-Za-z_]/i.test(a) || /^%[A-Za-z_][A-Za-z0-9_]*%$/.test(a)),
+      )
+    ) {
       escalate(
         'deny',
         'critical',
@@ -1459,7 +1521,7 @@ export function evaluateBashCommand(command        , ctx                  )     
         const resolved = pathVal.startsWith('/')
           ? posix.normalize(pathVal)
           : posix.normalize(posix.join(trackedCwd, pathVal));
-        if (WIN_DRIVE_MNT_RE.test(resolved) || resolved === '/mnt') {
+        if (ctx.mode !== 'host-posix' && (WIN_DRIVE_MNT_RE.test(resolved) || resolved === '/mnt')) {
           escalate('deny', 'critical', `Direct Windows drive (/mnt) access from WSL sandbox is forbidden: ${resolved}`, true);
         }
         for (const sysPrefix of SYSTEM_PROTECTED_PREFIXES) {
@@ -1648,14 +1710,30 @@ export function evaluateBashCommand(command        , ctx                  )     
           subIdx++;
           continue;
         }
-        if (a === '--work-tree' || a === '--git-dir' || a === '-c') {
-          if (a === '-c' && subIdx + 1 < args.length) {
-            const key = args[subIdx + 1] .split('=')[0]?.toLowerCase() ?? '';
-            if (SENSITIVE_GIT_CONFIG_KEYS.has(key)) {
-              escalate('ask', 'high', `git -c overriding sensitive config key (${key}) requires approval`);
-            }
+        if ((a === '--work-tree' || a === '--git-dir') && subIdx + 1 < args.length) {
+          const dirArg = args[subIdx + 1] ;
+          const resolved = dirArg.startsWith('/') ? posix.normalize(dirArg) : posix.normalize(posix.join(trackedCwd, dirArg));
+          if (!isPathInside(ctx.workspaceRoot, resolved)) {
+            externalPaths.add(resolved);
+            escalate('ask', 'high', `git ${a} targets external directory: ${resolved}`, true);
           }
           subIdx += 2;
+          continue;
+        }
+        if (a === '-c' && subIdx + 1 < args.length) {
+          const key = args[subIdx + 1] .split('=')[0]?.toLowerCase() ?? '';
+          if (SENSITIVE_GIT_CONFIG_KEYS.has(key)) {
+            escalate('ask', 'high', `git -c overriding sensitive config key (${key}) requires approval`);
+          }
+          subIdx += 2;
+          continue;
+        }
+        if (a.startsWith('-c') && a.length > 2) {
+          const key = a.slice(2).split('=')[0]?.toLowerCase() ?? '';
+          if (SENSITIVE_GIT_CONFIG_KEYS.has(key)) {
+            escalate('ask', 'high', `git -c overriding sensitive config key (${key}) requires approval`);
+          }
+          subIdx++;
           continue;
         }
         if (a.startsWith('-')) {
@@ -1696,6 +1774,8 @@ export function evaluateBashCommand(command        , ctx                  )     
         const nextCwd = target.startsWith('/') ? posix.normalize(target) : posix.normalize(posix.join(trackedCwd, target));
         checkPath(nextCwd);
         trackedCwd = nextCwd;
+      } else if (cmd === 'cd') {
+        trackedCwd = '/home';
       }
     } else if (PATH_ARITY[cmd] !== undefined) {
       const arity = PATH_ARITY[cmd] ;
@@ -1782,23 +1862,20 @@ export function evaluateBashCommand(command        , ctx                  )     
         }
       }
 
-      // Detect dangerous `curl/wget ... | sh/bash` and `curl/wget ... | python/node/perl/ruby/php` patterns (peeling wrappers on both sides!)
+      // Detect dangerous multi-hop `curl/wget ... | ... | sh/bash` and `curl/wget ... | python/node/perl/ruby/php` patterns
       if (seg.pipedToNext && i + 1 < segments.length) {
         const curCmd = targetCmd;
         const nextCmd = unwrapPipeTargetCmd(segments[i + 1] .tokens);
         const nextIsShell = SHELL_BINARIES.has(nextCmd);
-        const nextIsInterp = INTERPRETER_BINARIES.has(nextCmd.toLowerCase());
-        if (nextIsShell || (DOWNLOAD_CRADLE_TOOLS.has(curCmd) && nextIsInterp)) {
-          if (DOWNLOAD_CRADLE_TOOLS.has(curCmd)) {
-            escalate(
-              'deny',
-              'critical',
-              `Remote download piped directly into shell/interpreter (${curCmd} | ${nextCmd}) is forbidden`,
-              true,
-            );
-          } else if (nextIsShell) {
-            escalate('ask', 'high', `Piping stream directly into shell (${nextCmd}) requires single-shot approval`, true);
-          }
+        if (DOWNLOAD_CRADLE_TOOLS.has(curCmd) && (pipelineFeedsShell || pipelineFeedsInterp)) {
+          escalate(
+            'deny',
+            'critical',
+            `Remote download piped directly into shell/interpreter pipeline (${curCmd} | ... | ${pipelineFeedsShell ? 'sh' : 'interpreter'}) is forbidden`,
+            true,
+          );
+        } else if (nextIsShell) {
+          escalate('ask', 'high', `Piping stream directly into shell (${nextCmd}) requires single-shot approval`, true);
         }
       }
 

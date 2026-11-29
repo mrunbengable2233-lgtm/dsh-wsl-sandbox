@@ -1,6 +1,7 @@
-﻿<#
+#Requires -Version 7.0
+<#
 .SYNOPSIS
-  End-to-end real Windows + WSL 2 verification script for dsh-wsl-sandbox.
+  End-to-end real Windows + WSL 2 verification script for dsh-wsl-sandbox (PowerShell 7 / pwsh).
   Zero hardcoded distro/path assumptions: auto-discovers installed WSL 2 distros
   (including WSL Manager imported/moved VHDX instances), reuses DSH's shared Node
   carrier on Windows if standalone node.exe is absent, and stages the runner into
@@ -14,10 +15,10 @@
   5) Optional host USBIP (`usbipd`) & driver diagnostics
 
 .EXAMPLE
-  .\tests\windows-wsl-verify\verify-wsl2.ps1
+  pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\windows-wsl-verify\verify-wsl2.ps1
 
 .EXAMPLE
-  .\tests\windows-wsl-verify\verify-wsl2.ps1 -Distro Ubuntu-26.04 -Profile standard
+  pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\windows-wsl-verify\verify-wsl2.ps1 -Distro Ubuntu-26.04 -Profile standard
 #>
 
 [CmdletBinding()]
@@ -29,16 +30,73 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$script:Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = $script:Utf8NoBom
+try { [Console]::InputEncoding = $script:Utf8NoBom } catch {}
+try { [Console]::OutputEncoding = $script:Utf8NoBom } catch {}
+
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
 $DshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME ".dsh" }
 
+function Convert-WslProcessBytesToText {
+  param([byte[]]$Bytes)
+  if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return "" }
+  if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) {
+    return ([System.Text.Encoding]::Unicode.GetString($Bytes, 2, $Bytes.Length - 2) -replace "`0", "")
+  }
+  if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
+    return ([System.Text.Encoding]::UTF8.GetString($Bytes, 3, $Bytes.Length - 3) -replace "`0", "")
+  }
+  $sampleLen = [Math]::Min($Bytes.Length, 512)
+  $oddZeros = 0
+  $evenZeros = 0
+  for ($i = 0; $i -lt $sampleLen; $i++) {
+    if ($Bytes[$i] -eq 0) {
+      if (($i % 2) -eq 1) { $oddZeros++ } else { $evenZeros++ }
+    }
+  }
+  if ($Bytes.Length -ge 4 -and $oddZeros -gt 0 -and $oddZeros -ge [Math]::Max(2, [int]($sampleLen / 8)) -and $evenZeros -eq 0) {
+    return ([System.Text.Encoding]::Unicode.GetString($Bytes) -replace "`0", "")
+  }
+  return ([System.Text.Encoding]::UTF8.GetString($Bytes) -replace "`0", "")
+}
+
+function Test-SupportedHostNode {
+  param([Parameter(Mandatory = $true)][string]$ExePath, [bool]$ElectronRunAsNode = $false)
+  if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $false }
+  $prevElectron = $env:ELECTRON_RUN_AS_NODE
+  $prevNodeOpts = $env:NODE_OPTIONS
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $env:NODE_OPTIONS = $null
+    if ($ElectronRunAsNode) { $env:ELECTRON_RUN_AS_NODE = "1" }
+    $verOut = (& $ExePath -v 2>$null | Select-Object -Last 1)
+    if ($LASTEXITCODE -ne 0 -or -not $verOut) { return $false }
+    if ([string]$verOut.Trim() -match '^v?(\d+)\.(\d+)\.(\d+)') {
+      $maj = [int]$Matches[1]
+      $min = [int]$Matches[2]
+      return ($maj -gt 20 -or ($maj -eq 20 -and $min -ge 11))
+    }
+    return $false
+  } catch {
+    return $false
+  } finally {
+    $ErrorActionPreference = $prevEap
+    $env:ELECTRON_RUN_AS_NODE = $prevElectron
+    $env:NODE_OPTIONS = $prevNodeOpts
+  }
+}
+
 function Resolve-SharedHostNode {
-  if ($env:DSH_NODE_PATH -and (Test-Path -LiteralPath $env:DSH_NODE_PATH)) {
+  if ($env:DSH_NODE_PATH -and (Test-SupportedHostNode -ExePath $env:DSH_NODE_PATH)) {
     return [pscustomobject]@{ Exe = $env:DSH_NODE_PATH; ElectronRunAsNode = $false; Label = "DSH_NODE_PATH" }
   }
-  $pathNode = Get-Command node -ErrorAction SilentlyContinue
-  if ($pathNode -and $pathNode.Source) {
-    return [pscustomobject]@{ Exe = $pathNode.Source; ElectronRunAsNode = $false; Label = "PATH ($($pathNode.Source))" }
+  $pathNodes = @(Get-Command node -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -imatch '\.exe$' })
+  foreach ($pn in $pathNodes) {
+    if ($pn -and $pn.Source -and (Test-SupportedHostNode -ExePath $pn.Source)) {
+      return [pscustomobject]@{ Exe = $pn.Source; ElectronRunAsNode = $false; Label = "PATH ($($pn.Source))" }
+    }
   }
   foreach ($c in @(
     (Join-Path $DshHome "runtime\node.exe"),
@@ -46,7 +104,7 @@ function Resolve-SharedHostNode {
     (Join-Path $HOME ".volta\bin\node.exe"),
     (Join-Path $env:ProgramFiles "nodejs\node.exe")
   )) {
-    if ($c -and (Test-Path -LiteralPath $c)) {
+    if (Test-SupportedHostNode -ExePath $c) {
       return [pscustomobject]@{ Exe = $c; ElectronRunAsNode = $false; Label = "Shared Node ($c)" }
     }
   }
@@ -57,11 +115,11 @@ function Resolve-SharedHostNode {
     $foundExe = Get-Item -Path $g -ErrorAction SilentlyContinue |
       Where-Object { $_.Name -notmatch 'unins|update|crash|elevate' } |
       Select-Object -First 1
-    if ($foundExe) {
+    if ($foundExe -and (Test-SupportedHostNode -ExePath $foundExe.FullName -ElectronRunAsNode $true)) {
       return [pscustomobject]@{ Exe = $foundExe.FullName; ElectronRunAsNode = $true; Label = "Shared DSH Desktop Carrier" }
     }
   }
-  throw "Could not find Node.js or DSH Desktop carrier on Windows host. Set DSH_NODE_PATH or install DSH/Node."
+  throw "Could not find Node.js (>= 20.11) or DSH Desktop carrier on Windows host. Set DSH_NODE_PATH or install DSH/Node."
 }
 
 function Invoke-SharedHostNode {
@@ -133,25 +191,32 @@ function Invoke-WslShStdin {
   $psi.UseShellExecute = $false
   $psi.RedirectStandardInput = $true
   $psi.CreateNoWindow = (-not $PassThruConsole)
+  if ($psi.EnvironmentVariables.ContainsKey("WSLENV")) {
+    $psi.EnvironmentVariables.Remove("WSLENV")
+  }
   if (-not $PassThruConsole) {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
   }
-  if ($null -ne $psi.PSObject.Properties["ArgumentList"]) {
-    foreach ($item in $argList) { [void]$psi.ArgumentList.Add($item) }
-  } else {
-    $psi.Arguments = (($argList | ForEach-Object { Format-WslWin32Arg $_ }) -join " ")
-  }
+  foreach ($item in $argList) { [void]$psi.ArgumentList.Add($item) }
   $proc = New-Object System.Diagnostics.Process
   $proc.StartInfo = $psi
   if (-not $proc.Start()) {
     throw "Failed to start wsl.exe for distro '$DistroName'."
   }
+  $outMs = $null
+  $errMs = $null
+  $outTask = $null
+  $errTask = $null
+  if (-not $PassThruConsole) {
+    $outMs = New-Object System.IO.MemoryStream
+    $errMs = New-Object System.IO.MemoryStream
+    $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($outMs)
+    $errTask = $proc.StandardError.BaseStream.CopyToAsync($errMs)
+  }
   $lfScript = ($Script -replace "`r`n", "`n") -replace "`r", ""
   if (-not $lfScript.EndsWith("`n")) { $lfScript += "`n" }
-  $bytes = [System.Text.Encoding]::UTF8.GetBytes($lfScript)
+  $bytes = $script:Utf8NoBom.GetBytes($lfScript)
   try {
     $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
     $proc.StandardInput.BaseStream.Flush()
@@ -161,13 +226,17 @@ function Invoke-WslShStdin {
     $proc.WaitForExit()
     return [pscustomobject]@{ ExitCode = $proc.ExitCode; Stdout = ""; Stderr = "" }
   }
-  $outTask = $proc.StandardOutput.ReadToEndAsync()
-  $errTask = $proc.StandardError.ReadToEndAsync()
+  $outTask.GetAwaiter().GetResult()
+  $errTask.GetAwaiter().GetResult()
   $proc.WaitForExit()
+  $stdout = Convert-WslProcessBytesToText -Bytes $outMs.ToArray()
+  $stderr = Convert-WslProcessBytesToText -Bytes $errMs.ToArray()
+  $outMs.Dispose()
+  $errMs.Dispose()
   return [pscustomobject]@{
     ExitCode = $proc.ExitCode
-    Stdout   = ($outTask.GetAwaiter().GetResult() -replace "`0", "")
-    Stderr   = ($errTask.GetAwaiter().GetResult() -replace "`0", "")
+    Stdout   = $stdout
+    Stderr   = $stderr
   }
 }
 
@@ -179,7 +248,7 @@ Write-Host "============================================================" -Foreg
 
 # Step 1: Build dist/ and auto-discover WSL 2 distro if omitted
 Write-Host "`n[1/5] Building TypeScript artifacts & discovering WSL 2 distributions (Host Node: $($hostNode.Label))..."
-Push-Location $RepoRoot
+Push-Location -LiteralPath $RepoRoot
 try {
   Invoke-SharedHostNode -Runtime $hostNode -Arguments @("scripts/build.mjs")
   if (-not $Distro -or $Distro.Trim() -eq "") {
@@ -228,8 +297,26 @@ if ($Profile) {
 if ($UpstreamProxy) {
   $doctorShArgs += @("--proxy", $UpstreamProxy)
 }
-$doctorRes = Invoke-WslShStdin -DistroName $Distro -Script $wslNodeBootstrap -ShArgs $doctorShArgs -PassThruConsole
-if ($doctorRes.ExitCode -ne 0) {
+if ($staged.PSObject.Properties["runDoctorPath"] -and $staged.runDoctorPath) {
+  $docArgs = @("-d", $Distro, "--cd", "/", "-e", "/bin/sh", [string]$staged.runDoctorPath, "--strict-wsl2")
+  if ($Profile) { $docArgs += @("--profile", $Profile) }
+  if ($UpstreamProxy) { $docArgs += @("--proxy", $UpstreamProxy) }
+  $prevErrPref = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  $prevWslEnv = $env:WSLENV
+  Remove-Item Env:\WSLENV -ErrorAction SilentlyContinue
+  try {
+    & wsl.exe @docArgs
+    $docExit = $LASTEXITCODE
+  } finally {
+    if ($null -ne $prevWslEnv) { $env:WSLENV = $prevWslEnv }
+    $ErrorActionPreference = $prevErrPref
+  }
+} else {
+  $doctorRes = Invoke-WslShStdin -DistroName $Distro -Script $wslNodeBootstrap -ShArgs $doctorShArgs -PassThruConsole
+  $docExit = $doctorRes.ExitCode
+}
+if ($docExit -ne 0) {
   throw "dsh-wsl-doctor reported BLOCKED verdict inside WSL 2 distro '$Distro'!"
 }
 
@@ -247,9 +334,9 @@ console.log('[OK] Windows->WSL2 RPC ping (shared WSL Node ' + res.nodeVersion + 
 await t.dispose();
 console.log('[OK] WslTransport disposed cleanly (child terminated, zero lease leak).');
 "@
-Push-Location $RepoRoot
+Push-Location -LiteralPath $RepoRoot
 try {
-  Invoke-SharedHostNode -Runtime $hostNode -Arguments @("--input-type=module", "-e", $pingScript, $Distro, $staged.runnerPath)
+  Invoke-SharedHostNode -Runtime $hostNode -Arguments @("--input-type=module", "-e", $pingScript, "--", $Distro, $staged.runnerPath)
 } finally {
   Pop-Location
 }
@@ -259,22 +346,28 @@ Write-Host "`n[4/5] Running real Linux kernel sandbox test suite inside WSL 2 '$
 $linuxRepo = ""
 $prevErrPref = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
+$prevWslEnv2 = $env:WSLENV
+Remove-Item Env:\WSLENV -ErrorAction SilentlyContinue
 try {
   $wslPathOut = & wsl.exe -d $Distro --cd / -e wslpath -a ($RepoRoot.Replace('\', '/')) 2>$null
   if ($LASTEXITCODE -eq 0 -and $wslPathOut) {
     $linuxRepo = ($wslPathOut -join "`n").Trim()
   }
 } catch { } finally {
+  if ($null -ne $prevWslEnv2) { $env:WSLENV = $prevWslEnv2 }
   $ErrorActionPreference = $prevErrPref
 }
 $hasRunTests = $false
 if ($linuxRepo) {
   $prevErrPref = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
+  $prevWslEnv3 = $env:WSLENV
+  Remove-Item Env:\WSLENV -ErrorAction SilentlyContinue
   try {
     & wsl.exe -d $Distro --cd / -e test -f "$linuxRepo/scripts/run-tests.mjs" 2>$null
     $hasRunTests = ($LASTEXITCODE -eq 0)
   } finally {
+    if ($null -ne $prevWslEnv3) { $env:WSLENV = $prevWslEnv3 }
     $ErrorActionPreference = $prevErrPref
   }
 }

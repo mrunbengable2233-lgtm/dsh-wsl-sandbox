@@ -50,7 +50,7 @@ export function buildWslRoutingPromptSection(
       '## [受控 AI 初始化引导模式已激活] 强制四步安装约束（不可跳过）',
       `- 当前引导通道状态：phase=\`${bootstrap.phase}\`, previewedDryRun=\`${bootstrap.previewedDryRun}\`, lockedTargetDistro=\`${lockedDistro}\`。`,
       '- **步骤 1/4（只读探测与选型确认）**：先向人类汇报已有 WSL 2 实例探测结果，确认三项参数：**目标发行版**、**环境档位**（`core` ~350MB / `standard` ~1.2GB / `universal` ~3.5GB）与**国内镜像/代理**（`global` 或 `cn`，以及可选 `upstreamProxy`；常规测试推荐默认 WSL `NAT` 网络模式，无需强制改为 `mirrored`）。',
-      '- **步骤 2/4（强制 `-DryRun` 预览与固定格式确认卡片）**：未完成 `-DryRun` 预览前，宿主 L0 门禁会自动机械拦截任何真实安装/部署命令。你必须先独立运行 `install-dsh-plugin.ps1 ... -DryRun`，并在聊天中向用户输出以下固定格式《安装脚本与变更预览卡片》，**等待用户明确回复确认**：',
+      '- **步骤 2/4（强制 `-DryRun` 预览与固定格式确认卡片）**：未完成 `-DryRun` 预览前，宿主 L0 门禁会自动机械拦截任何真实安装/部署命令。你必须先在 PowerShell 7 独立运行 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\\packages\\bootstrap\\install-dsh-plugin.ps1 ... -DryRun`，并在聊天中向用户输出以下固定格式《安装脚本与变更预览卡片》，**等待用户明确回复确认**：',
       '  ```markdown',
       '  ### 【安装脚本与变更预览卡片】',
       '  - **目标 WSL 2 发行版**：<Distro>',
@@ -60,7 +60,7 @@ export function buildWslRoutingPromptSection(
       '  - **将要执行的单步命令**：<展示 -DryRun 返回的精确命令与脚本路径>',
       '  - 请回复确认后，再申请真实安装单次审批；或前往「设置 -> WSL 2 沙箱」查看完整脚本源码与 SHA-256。',
       '  ```',
-      '- **步骤 3/4（分步单次人工审批安装）**：仅当人类确认卡片且 `-DryRun` 已通过后，才可发起真实安装（`install-dsh-plugin.ps1 -NonInteractive -Distro <Distro> -Profile <Profile> -Mirror <global|cn> -Provision`，无网/离线环境追加 `-Offline`）。严禁拼接 `;` / `|` / `&&` / `$()`，严禁使用 `wsl --shutdown` 或卸载脚本。',
+      '- **步骤 3/4（分步单次人工审批安装）**：仅当人类确认卡片且 `-DryRun` 已通过后，才可发起真实安装（`pwsh -NoProfile -ExecutionPolicy Bypass -File .\\packages\\bootstrap\\install-dsh-plugin.ps1 -NonInteractive -Distro <Distro> -Profile <Profile> -Mirror <global|cn> -Provision`，无网/离线环境追加 `-Offline`）。严禁拼接 `;` / `|` / `&&` / `$()`，严禁使用 `wsl --shutdown` 或卸载脚本。',
       '- **步骤 4/4（`dsh-wsl-doctor` 闭环验证）**：安装完成后执行 `wsl.exe -d <Distro> --cd / -e /bin/sh -c \'cd && exec /bin/sh .local/share/dsh-wsl-sandbox/runner/run-doctor.sh --strict-wsl2 --profile <Profile> --json\'` 验收（严禁给 `--cd` 传未加引号的 `~`，以免 pwsh 展开成 Windows `%USERPROFILE%`），首次 `wsl_bash` 绑定就绪后引导通道将自动关闭。',
     );
   }

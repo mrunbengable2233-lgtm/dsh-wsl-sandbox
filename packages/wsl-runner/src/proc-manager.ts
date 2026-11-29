@@ -8,10 +8,12 @@ import {
   buildBwrapArgs,
   type CollectedStream,
   compileSeccompBpf,
+  DEFAULT_RLIMITS,
   failSandbox,
   isPathInside,
   type ProcExecParams,
   type ProcExecResult,
+  type RlimitConfig,
   sanitizeSandboxEnv,
   type SessionBinding,
 } from '../../core/src/index.ts';
@@ -129,10 +131,46 @@ const DENIAL_SIGNATURES = [
 
 const RUNNER_FAILURE_SIGNATURES = [
   'bwrap:',
+  'prlimit:',
+  'setting rlimit',
   'setting up uid map',
   'creating new namespace failed',
   'execvp',
 ] as const;
+
+export function clampRlimitsToProcSelfLimits(requested?: Partial<RlimitConfig>): RlimitConfig {
+  const base: RlimitConfig = {
+    nproc: requested?.nproc ?? DEFAULT_RLIMITS.nproc,
+    nofile: requested?.nofile ?? DEFAULT_RLIMITS.nofile,
+    fsizeBytes: requested?.fsizeBytes ?? DEFAULT_RLIMITS.fsizeBytes,
+  };
+  if (process.platform !== 'linux') return base;
+  try {
+    const raw = fs.readFileSync('/proc/self/limits', 'utf8');
+    const parseHard = (line: string): number | undefined => {
+      const cols = line.trim().split(/\s{2,}/);
+      const hard = cols[2]?.trim().toLowerCase();
+      if (!hard || hard === 'unlimited') return undefined;
+      const n = Number(hard);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+    };
+    let hardNproc: number | undefined;
+    let hardNofile: number | undefined;
+    let hardFsize: number | undefined;
+    for (const line of raw.split(/\r?\n/)) {
+      if (line.startsWith('Max processes')) hardNproc = parseHard(line);
+      else if (line.startsWith('Max open files')) hardNofile = parseHard(line);
+      else if (line.startsWith('Max file size')) hardFsize = parseHard(line);
+    }
+    return {
+      nproc: hardNproc !== undefined ? Math.max(1, Math.min(base.nproc, hardNproc)) : base.nproc,
+      nofile: hardNofile !== undefined ? Math.max(32, Math.min(base.nofile, hardNofile)) : base.nofile,
+      fsizeBytes: hardFsize !== undefined ? Math.max(1024 * 1024, Math.min(base.fsizeBytes, hardFsize)) : base.fsizeBytes,
+    };
+  } catch {
+    return base;
+  }
+}
 
 interface ActiveProc {
   readonly execId: string;
@@ -230,37 +268,51 @@ class BoundedStreamCollector {
  * handlers (including `ConfinedTerminalManager`'s `__dsh_emit_cwd` trap or user scripts)
  * can NEVER clobber the outer bridge teardown that terminates `socat`/`node` immediately.
  */
-function wrapCommandWithUdsLoopbackBridge(innerCommand: string): string {
-  return [
-    '__dsh_proxy_port=$((38000 + ((${RANDOM:-0} + $$) % 20000)))',
-    '__dsh_port_hex=$(printf "%04X" "$__dsh_proxy_port")',
-    '__dsh_bridge_pid=""',
-    '__dsh_stop_bridge() { if [ -n "$__dsh_bridge_pid" ]; then kill "$__dsh_bridge_pid" 2>/dev/null || true; wait "$__dsh_bridge_pid" 2>/dev/null || true; __dsh_bridge_pid=""; fi; }',
-    'if command -v socat >/dev/null 2>&1; then',
-    '  socat "TCP-LISTEN:${__dsh_proxy_port},bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:/run/dsh-proxy/proxy.sock" </dev/null >/dev/null 2>&1 &',
-    '  __dsh_bridge_pid=$!',
-    'else',
-    '  node -e "const n=require(\'node:net\');n.createServer(c=>{const u=n.connect(\'/run/dsh-proxy/proxy.sock\');c.pipe(u);u.pipe(c);c.on(\'error\',()=>u.destroy());u.on(\'error\',()=>c.destroy());}).listen(Number(process.argv[1]),\'127.0.0.1\');" "$__dsh_proxy_port" </dev/null >/dev/null 2>&1 &',
-    '  __dsh_bridge_pid=$!',
-    'fi',
-    'trap __dsh_stop_bridge EXIT INT TERM',
-    'export HTTP_PROXY="http://127.0.0.1:${__dsh_proxy_port}"',
-    'export HTTPS_PROXY="http://127.0.0.1:${__dsh_proxy_port}"',
-    'export http_proxy="http://127.0.0.1:${__dsh_proxy_port}"',
-    'export https_proxy="http://127.0.0.1:${__dsh_proxy_port}"',
-    '__dsh_tries=0',
-    'while [ "$__dsh_tries" -lt 20 ]; do',
-    '  if grep -qi ":${__dsh_port_hex} " /proc/net/tcp 2>/dev/null; then break; fi',
-    '  __dsh_tries=$((__dsh_tries + 1))',
-    '  sleep 0.02',
-    'done',
-    '(',
-    innerCommand,
-    ')',
+const UDS_BRIDGE_PREAMBLE = [
+  '__dsh_proxy_port=$((38000 + ((${RANDOM:-0} + $$) % 20000)))',
+  '__dsh_port_hex=$(printf "%04X" "$__dsh_proxy_port")',
+  '__dsh_bridge_pid=""',
+  '__dsh_stop_bridge() { if [ -n "$__dsh_bridge_pid" ]; then kill "$__dsh_bridge_pid" 2>/dev/null || true; wait "$__dsh_bridge_pid" 2>/dev/null || true; __dsh_bridge_pid=""; fi; }',
+  'if command -v socat >/dev/null 2>&1; then',
+  '  socat "TCP-LISTEN:${__dsh_proxy_port},bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:/run/dsh-proxy/proxy.sock" </dev/null >/dev/null 2>&1 &',
+  '  __dsh_bridge_pid=$!',
+  'else',
+  '  node -e "const n=require(\'node:net\');n.createServer(c=>{const u=n.connect(\'/run/dsh-proxy/proxy.sock\');c.pipe(u);u.pipe(c);c.on(\'error\',()=>u.destroy());u.on(\'error\',()=>c.destroy());}).listen(Number(process.argv[1]),\'127.0.0.1\');" "$__dsh_proxy_port" </dev/null >/dev/null 2>&1 &',
+  '  __dsh_bridge_pid=$!',
+  'fi',
+  'trap __dsh_stop_bridge EXIT INT TERM',
+  'export HTTP_PROXY="http://127.0.0.1:${__dsh_proxy_port}"',
+  'export HTTPS_PROXY="http://127.0.0.1:${__dsh_proxy_port}"',
+  'export http_proxy="http://127.0.0.1:${__dsh_proxy_port}"',
+  'export https_proxy="http://127.0.0.1:${__dsh_proxy_port}"',
+  '__dsh_tries=0',
+  'while [ "$__dsh_tries" -lt 20 ]; do',
+  '  if grep -qi ":${__dsh_port_hex} " /proc/net/tcp 2>/dev/null; then break; fi',
+  '  __dsh_tries=$((__dsh_tries + 1))',
+  '  sleep 0.02',
+  'done',
+];
+
+function buildBridgedScriptArgv(bashExe: string, innerCommand: string): string[] {
+  const bridgeScript = [
+    ...UDS_BRIDGE_PREAMBLE,
+    '"$1" -c "$2" dsh-cmd',
     '__dsh_inner_rc=$?',
     '__dsh_stop_bridge',
     'exit $__dsh_inner_rc',
   ].join('\n');
+  return [bashExe, '-c', bridgeScript, 'dsh-bridge', bashExe, innerCommand];
+}
+
+function buildBridgedExecArgv(bashExe: string, innerArgv: readonly string[]): string[] {
+  const bridgeScript = [
+    ...UDS_BRIDGE_PREAMBLE,
+    '"$@"',
+    '__dsh_inner_rc=$?',
+    '__dsh_stop_bridge',
+    'exit $__dsh_inner_rc',
+  ].join('\n');
+  return [bashExe, '-c', bridgeScript, 'dsh-bridge', ...innerArgv];
 }
 
 /**
@@ -451,11 +503,11 @@ export class ConfinedProcManager {
     if (params.argv && params.argv.length > 0 && !useBridge) {
       targetArgv = [...params.argv];
     } else if (params.command !== undefined) {
-      const script = useBridge ? wrapCommandWithUdsLoopbackBridge(params.command) : params.command;
-      targetArgv = [bashExe, '-c', script];
+      targetArgv = useBridge
+        ? buildBridgedScriptArgv(bashExe, params.command)
+        : [bashExe, '-c', params.command];
     } else if (params.argv && params.argv.length > 0 && useBridge) {
-      const quoted = params.argv.map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(' ');
-      targetArgv = [bashExe, '-c', wrapCommandWithUdsLoopbackBridge(quoted)];
+      targetArgv = buildBridgedExecArgv(bashExe, params.argv);
     } else {
       failSandbox('INVALID_ACTION', 'proc.exec requires either command or argv');
     }
@@ -511,6 +563,8 @@ export class ConfinedProcManager {
 
     const usePrlimit = params.binding.hasPrlimit !== false && hasPrlimitBinary();
 
+    const clampedRlimits = clampRlimitsToProcSelfLimits(params.rlimits);
+
     let bwrapBuild;
     try {
       bwrapBuild = buildBwrapArgs({
@@ -523,7 +577,7 @@ export class ConfinedProcManager {
         seccompFd: 3,
         env: sanitizedEnv,
         homeDir,
-        rlimits: params.rlimits,
+        rlimits: clampedRlimits,
         usePrlimit,
         shares: params.binding.authorizedShares,
         devices: params.binding.authorizedDevices,

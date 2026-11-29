@@ -1,16 +1,16 @@
-﻿#Requires -Version 5.1
+#Requires -Version 7.0
 <#
 .SYNOPSIS
-  Complete, manifest-driven uninstaller for `dsh-wsl-sandbox` across Windows Host, WSL 2, `AGENTS.md`, and DSH Profiles.
+  Complete, manifest-driven uninstaller for `dsh-wsl-sandbox` across Windows Host, WSL 2, `AGENTS.md`, and DSH Profiles (PowerShell 7 / pwsh).
 
 .DESCRIPTION
   Cleanly reverses all 13 installation & runtime artifacts without requiring Node.js on Windows:
-    1. Unregisters `dsh-wsl-sandbox` from DSH CLI (`web` & `desktop` profiles).
+    1. Unregisters `dsh-wsl-sandbox` from DSH CLI (`web`, `desktop`, and `headless` profiles).
     2. Removes `<!-- dsh-wsl-sandbox:start/begin --> ... <!-- dsh-wsl-sandbox:end -->` blocks from every
        `AGENTS.md` recorded in `install-manifest.json` (plus optional `-ProjectAgentsMdDir`), deleting
        plugin-created empty `AGENTS.md` files.
     3. Inside WSL 2 (`--cd /`, zero `/mnt` lock):
-       - Restores `/etc/wsl.conf` and `/etc/apt/sources.list.d/*.bak` from pristine backups (unless `-SkipRestoreConfigs`);
+       - Restores `/etc/wsl.conf` and APT source files/backups (`/etc/apt/sources.list`, `/etc/apt/sources.list.d/*`) from pristine backups (unless `-SkipRestoreConfigs`);
        - Strips `.dsh-wsl-env.sh` hooks from `~/.bashrc`, `~/.profile`, `~/.bash_profile`, `~/.zshrc`, and deletes `~/.dsh-wsl-env.sh`;
        - Sweeps `/run/user/<uid>/dsh-wsl-*`, `/dev/shm/dsh-wsl-*`, and `/tmp/dsh-wsl-*` (unlocking `0444` `empty-mask` first);
        - Removes `~/.cache/dsh-wsl-sandbox`, `~/.local/share/dsh-wsl-sandbox`, and `0400`-protected `~/.config/dsh-wsl-sandbox`;
@@ -36,6 +36,27 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$script:Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$script:InitialWorkingDir = (Get-Location).Path
+$OutputEncoding = $script:Utf8NoBom
+try { [Console]::InputEncoding = $script:Utf8NoBom } catch {}
+try { [Console]::OutputEncoding = $script:Utf8NoBom } catch {}
+
+function Read-Utf8JsonFile {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+  return ($raw | ConvertFrom-Json)
+}
+
+function Write-Utf8NoBomFile {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
+    [switch]$LfOnly
+  )
+  $content = if ($LfOnly) { ($Text -replace "`r`n", "`n") -replace "`r", "" } else { $Text }
+  [System.IO.File]::WriteAllText($Path, $content, $script:Utf8NoBom)
+}
 
 if (-not $DshHome) {
   $DshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME ".dsh" }
@@ -46,11 +67,11 @@ $manifestPath = Join-Path $cfgDir "install-manifest.json"
 $defaultBackupDir = Join-Path $cfgDir "backups"
 
 $manifest = if (Test-Path -LiteralPath $manifestPath) {
-  try { Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $null }
+  try { Read-Utf8JsonFile -Path $manifestPath } catch { $null }
 } else { $null }
 
 $cfg = if (Test-Path -LiteralPath $cfgPath) {
-  try { Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $null }
+  try { Read-Utf8JsonFile -Path $cfgPath } catch { $null }
 } else { $null }
 
 if (-not $Distro) {
@@ -96,7 +117,12 @@ if ($manifest -and $manifest.agentsMdFiles) {
 }
 foreach ($extraDir in $ProjectAgentsMdDir) {
   if (-not $extraDir) { continue }
-  $cand = if ($extraDir -imatch 'AGENTS\.md$') { $extraDir } else { Join-Path $extraDir "AGENTS.md" }
+  $resolvedExtra = if ([System.IO.Path]::IsPathRooted($extraDir)) {
+    [System.IO.Path]::GetFullPath($extraDir)
+  } else {
+    [System.IO.Path]::GetFullPath((Join-Path $script:InitialWorkingDir $extraDir))
+  }
+  $cand = if ($resolvedExtra -imatch 'AGENTS\.md$') { $resolvedExtra } else { Join-Path $resolvedExtra "AGENTS.md" }
   if (-not $agentsMdTargets.Contains($cand)) { $agentsMdTargets.Add($cand) }
 }
 
@@ -106,13 +132,19 @@ Write-Host "Host Backup Dir  : $backupDir (exists=$(Test-Path -LiteralPath $back
 Write-Host "Target WSL Distro: $(if ($Distro) { $Distro } else { '(none configured)' })"
 Write-Host "AGENTS.md Targets: $(if ($agentsMdTargets.Count -gt 0) { $agentsMdTargets -join ', ' } else { '(none recorded)' })"
 
+$isInputRedirected = $false
+try { $isInputRedirected = [Console]::IsInputRedirected } catch { $isInputRedirected = $false }
 if (-not $DryRun -and -not $Yes) {
+  if ($isInputRedirected) {
+    throw "Stdin is redirected without -Yes. Re-run with -Yes (or -DryRun to preview without prompting)."
+  }
   $promptMsg = if ($PurgeToolchains) {
     "Proceed with full uninstall INCLUDING delta WSL toolchains/packages in '$Distro'? [y/N]"
   } else {
     "Proceed with uninstalling dsh-wsl-sandbox state, caches, runner & configs (keeps existing WSL compilers)? [Y/n]"
   }
   $ans = Read-Host $promptMsg
+  if ($null -eq $ans) { $ans = "" }
   if ($PurgeToolchains) {
     if ($ans.Trim() -notmatch '^(?i:y|yes)$') { Write-Host "Aborted."; exit 0 }
   } else {
@@ -144,11 +176,80 @@ if ($dshCmd) {
 
 # 2. Cleanly strip `<!-- dsh-wsl-sandbox:start/begin --> ... <!-- dsh-wsl-sandbox:end -->` from recorded AGENTS.md files
 function Remove-AgentsMdSection([string]$FilePath) {
+  if ($FilePath -match '^wsl:([^:]+):(\/.*)$') {
+    $wslDistro = $Matches[1]
+    $wslPath = $Matches[2]
+    if (-not $wslPath -or $wslPath -match '[\r\n\0]' -or $wslPath -like '/mnt/*') {
+      Write-Host "      [skip] Unsafe WSL AGENTS.md path: $FilePath" -ForegroundColor DarkGray
+      return
+    }
+    $qPath = "'" + ($wslPath -replace "'", "'\''") + "'"
+    $dryFlag = if ($DryRun) { "true" } else { "false" }
+    $wslAgentsBody = @'
+set -eu
+TARGET="$1"
+DRY="$2"
+if [ ! -f "$TARGET" ]; then
+  echo "[skip] AGENTS.md not found: $TARGET"
+  exit 0
+fi
+if ! grep -Eq '<!--[[:space:]]*dsh-wsl-sandbox:(start|begin)[[:space:]]*-->' "$TARGET"; then
+  echo "[skip] No dsh-wsl-sandbox marker block in: $TARGET"
+  exit 0
+fi
+TMP_CLEAN="$(mktemp)"
+awk '
+  BEGIN { in_blk = 0 }
+  /<!--[[:space:]]*dsh-wsl-sandbox:(start|begin)[[:space:]]*-->/ { in_blk = 1; next }
+  in_blk && /<!--[[:space:]]*dsh-wsl-sandbox:end[[:space:]]*-->/ { in_blk = 0; next }
+  !in_blk { sub(/\r$/, ""); print }
+' "$TARGET" > "$TMP_CLEAN"
+REMAIN="$(awk 'NF { found = 1 } END { print found + 0 }' "$TMP_CLEAN")"
+TRIM_HDR="$(tr -d ' \t\r\n' < "$TMP_CLEAN")"
+if [ "$REMAIN" -eq 0 ] || [ "$TRIM_HDR" = "#ProjectAgentInstructions" ]; then
+  if [ "$DRY" = "true" ]; then
+    echo "[dry-run] Delete plugin-created empty AGENTS.md: $TARGET"
+  else
+    rm -f "$TARGET"
+    echo "[ok] Deleted plugin-created empty AGENTS.md: $TARGET"
+  fi
+else
+  if [ "$DRY" = "true" ]; then
+    echo "[dry-run] Strip dsh-wsl-sandbox marker block from: $TARGET"
+  else
+    cat "$TMP_CLEAN" > "$TARGET"
+    echo "[ok] Removed dsh-wsl-sandbox block from: $TARGET"
+  fi
+fi
+rm -f "$TMP_CLEAN"
+'@ -replace "`r`n", "`n"
+    $wslAgentsSh = "set -- $qPath '$dryFlag'`n$wslAgentsBody`n"
+    $b64 = [Convert]::ToBase64String($script:Utf8NoBom.GetBytes($wslAgentsSh))
+    $cmd = "export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; command -v base64 >/dev/null 2>&1 || exit 126; printf %s YQ== | base64 -d >/dev/null 2>&1 || exit 126; printf %s $b64 | base64 -d | /bin/sh"
+    $wslArgs = @("-d", $wslDistro, "--cd", "/")
+    if ($Distro -and $wslDistro -eq $Distro -and $linuxUser -and $linuxUser -match '^[a-z_][a-z0-9_.-]{0,31}$') {
+      $wslArgs += @("-u", $linuxUser)
+    }
+    $wslArgs += @("-e", "/bin/sh", "-c", $cmd, "dsh-agents-uninstall")
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $prevWslEnv = $env:WSLENV
+    Remove-Item Env:\WSLENV -ErrorAction SilentlyContinue
+    try {
+      & wsl.exe @wslArgs
+    } catch {
+      Write-Warning "Failed cleaning WSL AGENTS.md '$FilePath': $($_.Exception.Message)"
+    } finally {
+      if ($null -ne $prevWslEnv) { $env:WSLENV = $prevWslEnv }
+      $ErrorActionPreference = $prevEap
+    }
+    return
+  }
   if (-not (Test-Path -LiteralPath $FilePath)) {
     Write-Host "      [skip] AGENTS.md not found: $FilePath" -ForegroundColor DarkGray
     return
   }
-  $raw = Get-Content -LiteralPath $FilePath -Raw -Encoding UTF8
+  $raw = [System.IO.File]::ReadAllText($FilePath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
   $pattern = '(?m)[ \t]*<!--\s*dsh-wsl-sandbox:(?:start|begin)\s*-->[\s\S]*?<!--\s*dsh-wsl-sandbox:end\s*-->[ \t]*\r?\n?'
   if ($raw -notmatch $pattern) {
     Write-Host "      [skip] No dsh-wsl-sandbox marker block in: $FilePath" -ForegroundColor DarkGray
@@ -166,8 +267,7 @@ function Remove-AgentsMdSection([string]$FilePath) {
     if ($DryRun) {
       Write-Host "[dry-run] Strip dsh-wsl-sandbox marker block from: $FilePath" -ForegroundColor DarkGray
     } else {
-      $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-      [System.IO.File]::WriteAllText($FilePath, "$stripped`n", $utf8NoBom)
+      Write-Utf8NoBomFile -Path $FilePath -Text "$stripped`n" -LfOnly
       Write-Host "      [ok] Removed dsh-wsl-sandbox block from: $FilePath" -ForegroundColor Green
     }
   }
@@ -195,41 +295,98 @@ if [ -f "$PROV" ]; then
   exec bash "$PROV" "$@" <&3 3<&-
 fi
 exec 3<&-
+set -eu
 DRY="false"
+SKIP_RESTORE="false"
 WS_ROOT=""
 CREATED_WS="false"
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY="true"; shift ;;
+    --skip-restore) SKIP_RESTORE="true"; shift ;;
     --workspace-root) WS_ROOT="$2"; shift 2 ;;
     --created-default-workspace) CREATED_WS="true"; shift ;;
     *) shift ;;
   esac
 done
+case "${HOME:-}" in
+  ""|/mnt/*) echo "[SECURITY] Refusing WSL uninstall when HOME is empty or under /mnt/*: ${HOME:-}" >&2; exit 2 ;;
+esac
+HOME_FS="$(df -PT "$HOME" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+case "$HOME_FS" in
+  9p|drvfs|cifs|smb*) echo "[SECURITY] Refusing WSL uninstall on non-native Windows filesystem ($HOME_FS): $HOME" >&2; exit 2 ;;
+esac
+run_elevated() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -n "$@" 2>/dev/null || sudo "$@"
+  elif command -v doas >/dev/null 2>&1; then
+    doas "$@"
+  else
+    return 1
+  fi
+}
 for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.zshrc"; do
   if [ -f "$rc" ] && [ ! -L "$rc" ] && [ -w "$rc" ] && grep -Fq '.dsh-wsl-env.sh' "$rc"; then
     if [ "$DRY" = "true" ]; then echo "[dry-run] Strip hook from $rc"; else
-      tmp="$(mktemp)"; grep -Fv '.dsh-wsl-env.sh' "$rc" > "$tmp" || true; cat "$tmp" > "$rc"; rm -f "$tmp"
+      tmp="$(mktemp)"
+      if [ -n "$tmp" ]; then
+        grep -Fv '.dsh-wsl-env.sh' "$rc" > "$tmp" || true
+        cat "$tmp" > "$rc"
+        rm -f "$tmp"
+      fi
     fi
   fi
 done
 TARGET_WS="${WS_ROOT:-$HOME/workspace}"
 if [ "$DRY" = "true" ]; then
+  if [ "$SKIP_RESTORE" != "true" ]; then
+    echo "[dry-run] Restore /etc/wsl.conf & /etc/apt backups from ~/.config/dsh-wsl-sandbox/backups/ if present"
+  fi
   echo "[dry-run] Remove ~/.dsh-wsl-env.sh, /tmp|/dev/shm|/run/user dsh-wsl-*, ~/.cache/dsh-wsl-sandbox, ~/.local/share/dsh-wsl-sandbox, ~/.config/dsh-wsl-sandbox, and empty $TARGET_WS"
 else
-  case "${HOME:-}" in
-    ""|/mnt/*) echo "[SECURITY] Refusing WSL uninstall when HOME is empty or under /mnt/*: ${HOME:-}" >&2; exit 2 ;;
-  esac
-  HOME_FS="$(df -PT "$HOME" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
-  case "$HOME_FS" in
-    9p|drvfs|cifs|smb*) echo "[SECURITY] Refusing WSL uninstall on non-native Windows filesystem ($HOME_FS): $HOME" >&2; exit 2 ;;
-  esac
+  if [ "$SKIP_RESTORE" != "true" ]; then
+    BK_DIR="$HOME/.config/dsh-wsl-sandbox/backups"
+    if [ -f "$BK_DIR/wsl.conf.orig" ]; then
+      run_elevated cp -f "$BK_DIR/wsl.conf.orig" /etc/wsl.conf 2>/dev/null || true
+    elif [ -f "$BK_DIR/wsl.conf.orig.absent" ] && [ -f /etc/wsl.conf ]; then
+      run_elevated rm -f /etc/wsl.conf 2>/dev/null || true
+    fi
+    if [ -d "$BK_DIR/apt" ]; then
+      if [ -f "$BK_DIR/apt/sources.list" ]; then
+        run_elevated cp -f "$BK_DIR/apt/sources.list" /etc/apt/sources.list 2>/dev/null || true
+      fi
+      if [ -d "$BK_DIR/apt/sources.list.d" ]; then
+        for ab in "$BK_DIR/apt/sources.list.d"/*; do
+          [ -f "$ab" ] || continue
+          run_elevated cp -f "$ab" "/etc/apt/sources.list.d/$(basename "$ab")" 2>/dev/null || true
+        done
+      fi
+      for ab in "$BK_DIR/apt"/*; do
+        [ -f "$ab" ] || continue
+        case "$(basename "$ab")" in
+          sources.list) ;;
+          *) run_elevated cp -f "$ab" "/etc/apt/sources.list.d/$(basename "$ab")" 2>/dev/null || true ;;
+        esac
+      done
+    fi
+    for bak in /etc/apt/sources.list.bak /etc/apt/sources.list.d/*.bak; do
+      [ -e "$bak" ] || continue
+      orig="${bak%.bak}"
+      if [ -e "$bak" ] && [ -e "$orig" ] && [ ! -d "$BK_DIR/apt" ]; then
+        run_elevated mv -f "$bak" "$orig" 2>/dev/null || true
+      else
+        run_elevated rm -f "$bak" 2>/dev/null || true
+      fi
+    done
+  fi
   rm -f "$HOME/.dsh-wsl-env.sh"
   for tb in "/run/user/$(id -u)" "/dev/shm" "/tmp"; do
     [ -d "$tb" ] || continue
     for d in "$tb"/dsh-wsl-runner-* "$tb"/dsh-wsl-proxy-*; do
       [ -e "$d" ] || continue
-      chmod -R u+w "$d" 2>/dev/null || true
+      chmod -R u+rwX "$d" 2>/dev/null || true
       rm -rf "$d" 2>/dev/null || true
     done
   done
@@ -238,7 +395,7 @@ else
     if [ -e "$pd" ]; then
       PD_FS="$(df -PT "$pd" 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
       case "$PD_FS" in 9p|drvfs|cifs|smb*) continue ;; esac
-      chmod -R u+w "$pd" 2>/dev/null || true
+      chmod -R u+rwX "$pd" 2>/dev/null || true
       rm -rf "$pd"
     fi
   done
@@ -259,8 +416,8 @@ fi
 
   $quotedFlags = ($wslFlags | ForEach-Object { "'" + ([string]$_ -replace "'", "'\''") + "'" }) -join " "
   $uninstallScript = "set -- $quotedFlags`n$inlineFallbackSh`n"
-  $uninstallB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($uninstallScript))
-  $uninstallBootstrap = "export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; exec 3<&0; printf %s $uninstallB64 | base64 -d | /bin/sh"
+  $uninstallB64 = [Convert]::ToBase64String($script:Utf8NoBom.GetBytes($uninstallScript))
+  $uninstallBootstrap = "export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; command -v base64 >/dev/null 2>&1 || exit 126; printf %s YQ== | base64 -d >/dev/null 2>&1 || exit 126; exec 3<&0; printf %s $uninstallB64 | base64 -d | /bin/sh"
 
   $wslArgs = @("-d", $Distro, "--cd", "/")
   if ($linuxUser -and $linuxUser -match '^[a-z_][a-z0-9_.-]{0,31}$') {
@@ -270,6 +427,8 @@ fi
 
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
+  $prevWslEnv = $env:WSLENV
+  Remove-Item Env:\WSLENV -ErrorAction SilentlyContinue
   try {
     & wsl.exe @wslArgs
     if ($LASTEXITCODE -ne 0) {
@@ -280,6 +439,7 @@ fi
     $wslCleanupOk = $false
     Write-Warning "Could not reach WSL distro '$Distro' ($($_.Exception.Message)); preserving host backups."
   } finally {
+    if ($null -ne $prevWslEnv) { $env:WSLENV = $prevWslEnv }
     $ErrorActionPreference = $prevEap
   }
 } else {
@@ -328,21 +488,31 @@ if ($RestoreHostWslConfig -and -not $SkipRestoreConfigs) {
   }
 }
 
+$script:hostCleanupOk = $true
 function Remove-ReadOnlyTree([string]$TargetDir) {
   if (-not (Test-Path -LiteralPath $TargetDir)) { return }
   if ($DryRun) {
     Write-Host "[dry-run] Clear ReadOnly attributes & remove directory: $TargetDir" -ForegroundColor DarkGray
     return
   }
-  Get-ChildItem -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
-    try {
-      if ($_.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
-        $_.Attributes = $_.Attributes -bxor [System.IO.FileAttributes]::ReadOnly
-      }
-    } catch {}
+  try {
+    Get-ChildItem -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+      try {
+        if ($_.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+          $_.Attributes = $_.Attributes -bxor [System.IO.FileAttributes]::ReadOnly
+        }
+      } catch {}
+    }
+    $rootItem = Get-Item -LiteralPath $TargetDir -Force -ErrorAction SilentlyContinue
+    if ($rootItem -and ($rootItem.Attributes -band [System.IO.FileAttributes]::ReadOnly)) {
+      $rootItem.Attributes = $rootItem.Attributes -bxor [System.IO.FileAttributes]::ReadOnly
+    }
+    Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction Stop
+    Write-Host "      [ok] Removed $TargetDir" -ForegroundColor Green
+  } catch {
+    $script:hostCleanupOk = $false
+    Write-Warning "Failed removing ${TargetDir}: $($_.Exception.Message)"
   }
-  Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue
-  Write-Host "      [ok] Removed $TargetDir" -ForegroundColor Green
 }
 
 Write-Host "[4/5] Removing Windows host plugin state & backups..." -ForegroundColor Cyan
@@ -373,7 +543,13 @@ if ($pluginInstalledDistro) {
       Write-Host "[dry-run] wsl.exe --unregister $pluginInstalledDistro" -ForegroundColor DarkGray
     } else {
       Write-Warning "[5/5] Unregistering WSL distro '$pluginInstalledDistro' (recorded as installed by dsh-wsl-sandbox)..."
-      & wsl.exe --unregister $pluginInstalledDistro
+      $prevWslEnv2 = $env:WSLENV
+      Remove-Item Env:\WSLENV -ErrorAction SilentlyContinue
+      try {
+        & wsl.exe --unregister $pluginInstalledDistro
+      } finally {
+        if ($null -ne $prevWslEnv2) { $env:WSLENV = $prevWslEnv2 }
+      }
     }
   } else {
     Write-Host "[5/5] Note: WSL distro '$pluginInstalledDistro' was originally installed via install-dsh-plugin.ps1 and was preserved to protect any personal files inside it." -ForegroundColor Yellow
@@ -383,4 +559,8 @@ if ($pluginInstalledDistro) {
   Write-Host "[5/5] Preserved existing WSL 2 distribution '$Distro'." -ForegroundColor Green
 }
 
+if (-not $script:hostCleanupOk -or -not $wslCleanupOk) {
+  Write-Warning "Uninstall completed with warnings (some paths could not be cleanly removed)."
+  exit 1
+}
 Write-Host "`nDone! dsh-wsl-sandbox uninstall finished cleanly." -ForegroundColor Green

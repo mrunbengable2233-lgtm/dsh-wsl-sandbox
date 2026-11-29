@@ -90,7 +90,9 @@ export function parseWslListVerbose(raw                 )                       
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ;
     // Skip header line (e.g. "  NAME   STATE   VERSION" or localized equivalents without trailing digit)
-    const m = line.match(/^\s*(\*)?\s*(.+?)\s{2,}(\S.*?)\s+(\d+)\s*$/);
+    const m = line.match(
+      /^\s*(\*)?\s*(.+?)\s+(Running|Stopped|Installing|Converting|Uninstalling|Updating|Registered|正在运行|已停止|正在安装|正在转换|正在卸载|\S+)\s+(\d+)\s*$/i,
+    );
     if (!m) continue;
     const isDefault = m[1] === '*';
     const name = m[2] .trim();
@@ -218,7 +220,7 @@ export function parseRegQueryLxssOutput(raw        )                            
     if (field === 'DistributionName' && value) {
       current.DistributionName = value;
     } else if (field === 'BasePath' && value) {
-      current.BasePath = value.replace(/^\\\\\?\\/, '');
+      current.BasePath = normalizeWinBasePath(value);
     } else if (field === 'Version') {
       const ver = parseRegDword(value);
       if (ver !== undefined) current.Version = ver;
@@ -296,11 +298,66 @@ export function parseWslVersionOutput(
   };
 }
 
+function cleanWslChildEnv()                    {
+  const env                    = { ...process.env };
+  delete env.WSLENV;
+  return env;
+}
+
+function normalizeWinBasePath(raw        )         {
+  if (/^\\\\\?\\UNC\\/i.test(raw)) {
+    return '\\\\' + raw.slice(8);
+  }
+  return raw.replace(/^\\\\\?\\/, '');
+}
+
+const LXSS_PWSH_QUERY_SCRIPT = [
+  '$utf8 = [System.Text.UTF8Encoding]::new($false)',
+  '[Console]::OutputEncoding = $utf8',
+  '$items = @()',
+  '$root = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss"',
+  'if (Test-Path -LiteralPath $root) {',
+  '  Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue | ForEach-Object {',
+  '    $p = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue',
+  '    if ($p -and $p.DistributionName) {',
+  '      $bp = if ($p.BasePath) { [string]$p.BasePath } else { "" }',
+  '      if ($bp -match "^\\\\\\\\\\?\\\\UNC\\\\(.+)$") { $bp = "\\\\" + $Matches[1] } else { $bp = $bp -replace "^\\\\\\\\\\?\\\\", "" }',
+  '      $items += [PSCustomObject]@{ DistributionName = [string]$p.DistributionName; BasePath = $bp; Version = [int]($p.Version); DefaultUid = if ($null -ne $p.DefaultUid) { [int]$p.DefaultUid } else { -1 } }',
+  '    }',
+  '  }',
+  '}',
+  'Write-Output (ConvertTo-Json -InputObject @($items) -Compress)',
+].join('\n');
+
+const LXSS_PWSH_QUERY_B64 = Buffer.from(LXSS_PWSH_QUERY_SCRIPT, 'utf16le').toString('base64');
+
+function parseLxssJsonOutput(raw                 )                                 {
+  const map = new Map                           ();
+  const text = (typeof raw === 'string' ? raw : raw.toString('utf8')).replace(/^\uFEFF/, '').trim();
+  if (!text) return map;
+  try {
+    const parsed = JSON.parse(text)                                           ;
+    const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+    for (const item of list) {
+      if (item && item.DistributionName) {
+        map.set(item.DistributionName.toLowerCase(), {
+          ...item,
+          ...(item.BasePath ? { BasePath: normalizeWinBasePath(item.BasePath) } : {}),
+        });
+      }
+    }
+  } catch {
+    // Ignore malformed output
+  }
+  return map;
+}
+
 export function probeHostWslVersion()                                 {
   if (process.platform !== 'win32' || isHostSpawnDisabled()) return undefined;
   const res = spawnSync('wsl.exe', ['--version'], {
     timeout: 4000,
     windowsHide: true,
+    env: cleanWslChildEnv(),
   });
   return parseWslVersionOutput(res.stdout ?? Buffer.alloc(0), res.status);
 }
@@ -324,6 +381,7 @@ function spawnBufferAsync(
         stdio: [stdinInput ? 'pipe' : 'ignore', 'pipe', 'ignore'],
         shell: false,
         windowsHide: true,
+        ...(command.toLowerCase().includes('wsl') ? { env: cleanWslChildEnv() } : {}),
       });
     } catch {
       resolve({ status: null, stdout: Buffer.alloc(0) });
@@ -365,46 +423,20 @@ function spawnBufferAsync(
 }
 
 /**
- * Read-only query of Windows `HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss\*`.
+ * Read-only query of Windows `HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss\*` via PowerShell 7 (`pwsh.exe`).
  * Captures imported/moved distros (e.g. moved to D:\WSL via WSL Manager or WSL Settings)
- * even when they vanish from Windows File Explorer's left "Linux" sidebar.
+ * even when they vanish from Windows File Explorer's left "Linux" sidebar, with native UTF-8 no-BOM JSON output.
  */
 export function queryWindowsLxssRegistry()                                 {
   const map = new Map                           ();
   if (process.platform !== 'win32' || isHostSpawnDisabled()) return map;
 
-  const ps = [
-    '$items = @();',
-    '$root = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss";',
-    'if (Test-Path $root) {',
-    '  Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object {',
-    '    $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue;',
-    '    if ($p -and $p.DistributionName) {',
-    '      $bp = if ($p.BasePath) { [string]$p.BasePath -replace "^\\\\\\\\\\?\\\\", "" } else { "" };',
-    '      $items += [PSCustomObject]@{ DistributionName = [string]$p.DistributionName; BasePath = $bp; Version = [int]($p.Version); DefaultUid = if ($null -ne $p.DefaultUid) { [int]$p.DefaultUid } else { -1 } };',
-    '    }',
-    '  }',
-    '};',
-    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
-    'ConvertTo-Json -InputObject $items -Compress',
-  ].join(' ');
-
-  const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-    encoding: 'utf8',
+  const res = spawnSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', LXSS_PWSH_QUERY_B64], {
     timeout: 6000,
     windowsHide: true,
   });
-  if (res.status !== 0 || !res.stdout) return map;
-  try {
-    const parsed = JSON.parse(res.stdout.trim())                                           ;
-    const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
-    for (const item of list) {
-      if (item.DistributionName) {
-        map.set(item.DistributionName.toLowerCase(), item);
-      }
-    }
-  } catch {
-    // Ignore malformed output
+  if (res.status === 0 && res.stdout && res.stdout.length > 0) {
+    return parseLxssJsonOutput(res.stdout);
   }
   return map;
 }
@@ -412,6 +444,14 @@ export function queryWindowsLxssRegistry()                                 {
 export async function queryWindowsLxssRegistryAsync()                                          {
   if (process.platform !== 'win32' || isHostSpawnDisabled()) {
     return new Map                           ();
+  }
+  const pwshRes = await spawnBufferAsync(
+    'pwsh.exe',
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', LXSS_PWSH_QUERY_B64],
+    6000,
+  );
+  if (pwshRes.status === 0 && pwshRes.stdout.length > 0) {
+    return parseLxssJsonOutput(pwshRes.stdout);
   }
   const res = await spawnBufferAsync(
     'reg.exe',
@@ -475,24 +515,27 @@ export function discoverWslDistros()                     {
   const res = spawnSync('wsl.exe', ['--list', '--verbose'], {
     timeout: 6000,
     windowsHide: true,
+    env: cleanWslChildEnv(),
   });
+  const wslVersionInfo = probeHostWslVersion();
 
   const parsed = res.status === 0 && res.stdout ? parseWslListVerbose(res.stdout) : [];
   const merged = mergeWslDistrosWithLxss(parsed, lxss);
-  return buildDiscoveryReport(merged);
+  return buildDiscoveryReport(merged, wslVersionInfo);
 }
 
 export async function discoverWslDistrosAsync()                              {
   if (process.platform !== 'win32' || isHostSpawnDisabled()) {
     return buildDiscoveryReport([]);
   }
-  const [lxss, res] = await Promise.all([
+  const [lxss, res, wslVersionInfo] = await Promise.all([
     queryWindowsLxssRegistryAsync(),
     spawnBufferAsync('wsl.exe', ['--list', '--verbose'], 6000),
+    probeHostWslVersionAsync(),
   ]);
   const parsed = res.status === 0 && res.stdout.length > 0 ? parseWslListVerbose(res.stdout) : [];
   const merged = mergeWslDistrosWithLxss(parsed, lxss);
-  return buildDiscoveryReport(merged);
+  return buildDiscoveryReport(merged, wslVersionInfo);
 }
 
 /**
@@ -566,6 +609,7 @@ export function probeWslDistroUser(distro        , username         )           
     input: inv.input,
     timeout: 10_000,
     windowsHide: true,
+    env: cleanWslChildEnv(),
   });
   if (res.status !== 0 || !res.stdout) return null;
   return parseProbeUserStdout(distro, decodeWslOutput(res.stdout));

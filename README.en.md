@@ -1,4 +1,4 @@
-# `dsh-wsl-sandbox` — DeepSeek Harness (DSH) WSL 2 Execution Backend & OS Sandbox (`v0.3.0`)
+# `dsh-wsl-sandbox` — DeepSeek Harness (DSH) WSL 2 Execution Backend & OS Sandbox (`v0.4.0`)
 
 > **Language / 语言选择**: [**简体中文**](./README.md) | **English**
 
@@ -26,7 +26,7 @@ Codex-grade Linux kernel sandbox (`bubblewrap` + native `seccomp-bpf` + `prlimit
 | **`packages/core`** | Pure TypeScript (zero runtime npm dependencies, zero `node-gyp`): `node-runtime.ts` (shares DSH's `process.execPath` / `ELECTRON_RUN_AS_NODE=1` on Windows and reuses Linux Node `>=22` / 24 LTS inside WSL while blocking `/mnt/*` `.exe`), `logger.ts` (`2.5s`/`64 KiB` coalesced NDJSON sink with `0` idle open FDs, `3s` burst folding, `120/10s` disk rate cap, `5 MiB × 3` rotation, recursive secret redaction, RAM-served UI queries), `binding.ts` & `env-sanitizer.ts` & `dangerous-paths.ts` (DIY distro & single-folder share normalization, USB/HID/CDC/video/serial device validation, Checklist B + `.env*` depth-3 masking + `$HOME` config dir masking), `seccomp-bpf.ts` & `bwrap-builder.ts` (`x86_64`/`aarch64` cBPF compiler blocking `io_uring_*`, `AF_VSOCK`, `AF_PACKET`, `ptrace`, `mount`, `bpf`, `x32`), `pwsh-system-parser.ts` + `pwsh-guard.ts` + 8-layer `bash-ast-guard.ts` (official PowerShell `[System.Management.Automation.Language.Parser]` AST worker + POSIX dialect & physical hardware/driver single-shot guard), `approval-controller.ts`, and `uds-proxy.ts` (SSRF + DNS-rebinding defense + clean socket teardown). |
 | **`packages/wsl-runner`** | Persistent in-distro NDJSON RPC worker staged in native WSL `ext4` (`~/.local/share/dsh-wsl-sandbox/runner/` — zero `/mnt` dependency, zero Windows NTFS lock): streams structured logs over memory pipe to Host `StructuredLogger`, `probe`, `ConfinedFsService` (`O_NOFOLLOW` atomic writes + realpath confinement), `ConfinedProcManager` (`bwrap --seccomp 3` + `prlimit` + `(sessionId, terminalId)` `-pgid` teardown + `/proc/<pid>/stat` PGID verification + subshell-safe UDS bridge cleanup), `ConfinedTerminalManager`, `wsl.backupConfigs` (`0400` read-only), and managed `UdsAllowlistProxy` with lease watchdog. |
 | **`packages/dsh-plugin`** | Native `@deepseek-ai/dsh@0.2.2-rc.5` Cordis plugin (`cordis.patch.yml` + browser `client.js` `settings.section` slot): dynamic multi-distro & WSL Manager `Lxss` discovery (`wsl-discovery.ts`), single-flight `ensureBound()` + automatic native `ext4` staging (`stageRunnerIntoWslAsync`), 7 `wsl_*` tools with `AbortController` cancellation, non-invasive `ctx.systemPrompt` routing (`order: 4200`), monotonic `ctx.tools.guard` + `tools/pre-execute` host guard, `ApprovalBridge`, `0600` + Windows `icacls` `ConfigStore`, and `/wsl-sandbox/api/*` (DNS rebinding `Host` + CSRF `Origin`/`X-DSH-WSL-Client` hardened) + `/wsl-sandbox/ui` with built-in Chinese/English console switcher. |
-| **`packages/bootstrap`** | Laptop-friendly, **zero-Docker**, **zero-kernel-build**, **zero-`pyenv`-compile** provisioning across Ubuntu 26.04/24.04/22.04, Debian, Kali, Fedora, Arch (`archlinux`), openSUSE, and Alpine: `provision-wsl.sh` (`core`/`standard`/`universal` profiles in `profile.json` + incremental `provision-manifest.json`, Node 24 LTS fallback, `--step`, `--mirror cn`, `--proxy`, AppArmor `bwrap` setup, `--disable-automount`, `--uninstall`), pure-Node `scripts/stage-wsl-runner.mjs`, profile-aware `dsh-wsl-doctor`, and UTF-8 BOM + CRLF `install-dsh-plugin.ps1` / `uninstall-dsh-plugin.ps1`. |
+| **`packages/bootstrap`** | Laptop-friendly, **zero-Docker**, **zero-kernel-build**, **zero-`pyenv`-compile** provisioning across Ubuntu 26.04/24.04/22.04, Debian, Kali, Fedora, Arch (`archlinux`), openSUSE, and Alpine: `provision-wsl.sh` (`core`/`standard`/`universal` profiles in `profile.json` + incremental `provision-manifest.json`, Node 24 LTS fallback, `--step`, `--mirror cn`, `--proxy`, AppArmor `bwrap` setup, `--disable-automount`, `--uninstall`), pure-Node `scripts/stage-wsl-runner.mjs`, profile-aware `dsh-wsl-doctor`, and PowerShell 7 (`#Requires -Version 7.0`) UTF-8 (no BOM) + CRLF `install-dsh-plugin.ps1` / `uninstall-dsh-plugin.ps1`. |
 
 ---
 
@@ -37,19 +37,19 @@ Codex-grade Linux kernel sandbox (`bubblewrap` + native `seccomp-bpf` + `prlimit
 ### Path A: Pre-Install from PowerShell 7, then Register Plugin (Recommended)
 ```powershell
 # 1. Optional zero-write preview (checks target distro, paths & SHA-256 checksums):
-.\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -DryRun
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -DryRun
 
 # 2. Run installer & provisioning wizard (auto-discovers WSL 2 / WSL Manager distros,
 #    backs up .wslconfig & /etc/wsl.conf read-only, stages runner into native WSL ext4, and runs doctor):
-.\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -UpsertAgentsMd
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -UpsertAgentsMd
 
 # 3. Register plugin into DSH (Web/CLI or Desktop):
-dsh plugin --profile web add .\dsh-wsl-sandbox-0.3.0.tgz
-dsh plugin --profile desktop add .\dsh-wsl-sandbox-0.3.0.tgz
+dsh plugin --profile web add .\dsh-wsl-sandbox-0.4.0.tgz
+dsh plugin --profile desktop add .\dsh-wsl-sandbox-0.4.0.tgz
 ```
 
 ### Path B: Install Plugin First -> Preview Scripts -> Controlled 4-Step AI Bootstrap Channel
-1. Import/enable `dsh-wsl-sandbox-0.3.0.tgz` inside DSH;
+1. Import/enable `dsh-wsl-sandbox-0.4.0.tgz` inside DSH;
 2. Open **Settings -> WSL 2 Sandbox** (or `/wsl-sandbox/ui`) and click **Preview Installer Scripts & SHA-256**;
 3. Click **Open Bootstrap Channel & Copy Session Prompt** — host guards mechanically enforce **`1. Read-only Probe -> 2. -DryRun Preview Card -> 3. Single-Shot Install Approval -> 4. dsh-wsl-doctor`**, then auto-close the channel upon first verified `wsl_bash` binding.
 

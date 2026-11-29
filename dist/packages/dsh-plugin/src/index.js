@@ -199,6 +199,9 @@ export function apply(
         onBootstrapPreviewExecuted: (distro) => {
           sessionManager.markBootstrapPreviewCompleted(distro);
         },
+        onBootstrapPreviewFailed: () => {
+          sessionManager.revertBootstrapPreviewIfUnstarted();
+        },
         onBootstrapInstallExecuted: () => {
           sessionManager.markBootstrapInstallStarted();
         },
@@ -217,6 +220,9 @@ export function apply(
       getBootstrapState: () => sessionManager.getBootstrapChannelState(),
       onBootstrapPreviewExecuted: (distro) => {
         sessionManager.markBootstrapPreviewCompleted(distro);
+      },
+      onBootstrapPreviewFailed: () => {
+        sessionManager.revertBootstrapPreviewIfUnstarted();
       },
       onBootstrapInstallExecuted: () => {
         sessionManager.markBootstrapInstallStarted();
@@ -272,7 +278,8 @@ export function apply(
     }
     ctx.inject (['webServer'], (webCtx) => {
       const skipHttpRouter = httpRegistered;
-      if (!skipHttpRouter && getOptionalService(webCtx, 'http')) {
+      const registeredHttpOnWebCtx = !skipHttpRouter && Boolean(getOptionalService(webCtx, 'http'));
+      if (registeredHttpOnWebCtx) {
         httpRegistered = true;
       }
       const webDisposers = registerWslSandboxWebApi(webCtx, {
@@ -283,6 +290,9 @@ export function apply(
         skipHttpRouter,
       });
       registerSafeEffect(webCtx, () => {
+        if (registeredHttpOnWebCtx) {
+          httpRegistered = false;
+        }
         for (const fn of webDisposers.splice(0)) fn();
       });
     });

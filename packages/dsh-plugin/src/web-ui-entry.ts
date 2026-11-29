@@ -182,7 +182,7 @@ export function renderWslSandboxUiHtml(): string {
         <span id="brandSub" style="font-size:12.5px;font-weight:400;color:var(--text-secondary)">内核命名空间执行后端、单壳方言防呆与物理硬件单次门禁</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        <span class="dsh-wsl-sbx-mono" style="font-size:12px;color:var(--text-secondary)">dsh-wsl-sandbox v0.3.0</span>
+        <span class="dsh-wsl-sbx-mono" style="font-size:12px;color:var(--text-secondary)">dsh-wsl-sandbox v0.4.0</span>
         <button class="dsh-wsl-sbx-btn dsh-wsl-sbx-btn-sec" id="btn-oobe-reopen" style="padding:3px 9px;font-size:11.5px" onclick="reopenOobeHint()">OOBE 初始化向导说明</button>
         <button class="dsh-wsl-sbx-btn dsh-wsl-sbx-btn-apply" id="langBtn-zh" style="padding:3px 9px;font-size:11.5px" onclick="setUiLang('zh')">简体中文</button>
         <button class="dsh-wsl-sbx-btn dsh-wsl-sbx-btn-sec" id="langBtn-en" style="padding:3px 9px;font-size:11.5px" onclick="setUiLang('en')">English</button>
@@ -221,7 +221,7 @@ export function renderWslSandboxUiHtml(): string {
       <!-- Status -->
       <section class="dsh-wsl-sbx-pane is-active" id="pane-status">
         <div class="dsh-wsl-sbx-card" id="sbxIntroBanner" style="border-color:var(--border-default);margin-bottom:14px">
-          <div style="font-weight:600;margin-bottom:4px" id="introTitle">WSL 2 沙箱后端概览 (v0.3.0)</div>
+          <div style="font-weight:600;margin-bottom:4px" id="introTitle">WSL 2 沙箱后端概览 (v0.4.0)</div>
           <div style="color:var(--text-secondary);font-size:12.5px;line-height:1.55" id="introBody">
             将 AI 的文件读写、构建与终端执行统一收敛到 WSL 2 原生 Linux 命名空间内（bubblewrap + seccomp-bpf + UDS 白名单代理），自动遮蔽 Windows 全盘（/mnt）与敏感配置目录（~/.dsh / ~/.ssh），并在宿主侧挂载微软官方 PowerShell AST 单壳防呆守卫与物理硬件/驱动单次人工审批锁。右上角可切换简体中文与英文说明。
           </div>
@@ -303,7 +303,7 @@ export function renderWslSandboxUiHtml(): string {
 bash ~/.local/share/dsh-wsl-sandbox/runner/packages/bootstrap/provision-wsl.sh --disable-automount
 # 如需一键还原原厂 /etc/wsl.conf：
 bash ~/.local/share/dsh-wsl-sandbox/runner/packages/bootstrap/provision-wsl.sh --restore-configs
-# 在 Windows PowerShell 中仅重启当前发行版（切勿用 wsl --shutdown 以免关掉其他 WSL 会话）：
+# 在 PowerShell 7 (pwsh) 中仅重启当前发行版（切勿用 wsl --shutdown 以免关掉其他 WSL 会话）：
 wsl.exe --terminate &lt;当前发行版&gt;</pre>
           </div>
 
@@ -454,7 +454,7 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
             <div>
               <b>4. 落盘足迹清单、包缓存清理与一键可逆卸载</b>
               <div style="font-size:12px;color:var(--text-secondary);margin-top:4px">
-                无需翻查安装日志，实时查看宿主与 WSL 2 侧全部落盘目录体积，一键清空 <span class="dsh-wsl-sbx-mono">~/.cache/dsh-wsl-sandbox</span> 工作区包缓存或移除 <span class="dsh-wsl-sbx-mono">AGENTS.md</span> 注入块。彻底卸载请运行：<span class="dsh-wsl-sbx-mono">.\\packages\\bootstrap\\uninstall-dsh-plugin.ps1 [-DryRun] [-PurgeToolchains]</span>
+                无需翻查安装日志，实时查看宿主与 WSL 2 侧全部落盘目录体积，一键清空 <span class="dsh-wsl-sbx-mono">~/.cache/dsh-wsl-sandbox</span> 工作区包缓存或移除 <span class="dsh-wsl-sbx-mono">AGENTS.md</span> 注入块。彻底卸载请运行（PowerShell 7 / pwsh）：<span class="dsh-wsl-sbx-mono">pwsh -NoProfile -ExecutionPolicy Bypass -File .\\packages\\bootstrap\\uninstall-dsh-plugin.ps1 [-DryRun] [-PurgeToolchains]</span>
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px">
                 <button class="dsh-wsl-sbx-btn dsh-wsl-sbx-btn-sec" onclick="loadFootprint()">查看落盘足迹清单</button>
@@ -519,7 +519,7 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
       zh: {
         brandTitle: 'WSL 2 沙箱',
         brandSub: '内核命名空间执行后端、单壳方言防呆与物理硬件单次门禁',
-        introTitle: 'WSL 2 沙箱后端概览 (v0.3.0)',
+        introTitle: 'WSL 2 沙箱后端概览 (v0.4.0)',
         introBody: '将 AI 的文件读写、构建与终端执行统一收敛到 WSL 2 原生 Linux 命名空间内（bubblewrap + seccomp-bpf + UDS 白名单代理），自动遮蔽 Windows 全盘（/mnt）与敏感配置目录（~/.dsh / ~/.ssh），并在宿主侧挂载微软官方 PowerShell AST 单壳防呆守卫与物理硬件/驱动单次人工审批锁。右上角可切换简体中文与英文说明。',
         apply: '应用',
         reset: '还原',
@@ -549,7 +549,7 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
       en: {
         brandTitle: 'WSL 2 Sandbox',
         brandSub: 'Linux namespace execution backend, single-shell AST dialect guard & single-shot hardware approval',
-        introTitle: 'WSL 2 Sandbox Overview (v0.3.0)',
+        introTitle: 'WSL 2 Sandbox Overview (v0.4.0)',
         introBody: 'Confines agent file operations, builds, and shell execution inside a WSL 2 Linux namespace (bubblewrap + seccomp-bpf + UDS allowlist proxy), masks Windows drives (/mnt) and sensitive directories (~/.dsh / ~/.ssh), and enforces official Microsoft PowerShell AST guards plus physical hardware single-shot approvals.',
         apply: 'Apply',
         reset: 'Reset',
@@ -637,8 +637,11 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
       } catch {
         data = { ok: false, error: { message: text || ('HTTP ' + r.status) } };
       }
-      if (!r.ok && data && data.ok !== false) {
-        return { ok: false, error: data.error || { message: 'HTTP ' + r.status } };
+      if (!r.ok) {
+        if (data && typeof data === 'object' && data.status === undefined) data.status = r.status;
+        if (data && data.ok !== false) {
+          return { ok: false, status: r.status, error: data.error || { message: 'HTTP ' + r.status } };
+        }
       }
       return data;
     }
@@ -740,7 +743,11 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
         '</tbody>';
     }
     async function clearLogs() {
-      await api('DELETE', '/wsl-sandbox/api/logs');
+      const r = await api('DELETE', '/wsl-sandbox/api/logs');
+      if (!r || !r.ok) {
+        msg('清空日志失败: ' + ((r && r.error && r.error.message) || '未知错误'));
+        return;
+      }
       msg('已清空内存与本地轮转日志。');
       loadLogs();
     }
@@ -750,10 +757,30 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
         api('GET', '/wsl-sandbox/api/approvals'),
         api('GET', '/wsl-sandbox/api/audit')
       ]);
-      if (!st.ok) return;
+      if (!st.ok) {
+        const statusCode = st.status || '';
+        const errMsg = (st.error && st.error.message) || ('HTTP ' + statusCode);
+        msg((statusCode === 401 || statusCode === 403)
+          ? ('鉴权失败 (' + statusCode + ')：请在 DeepSeek Harness 本机面板认证后访问。详情: ' + errMsg)
+          : ('读取沙箱状态失败: ' + errMsg));
+        return;
+      }
       if (forceSync) formDirty = false;
       const c = st.config;
       const nr = st.nodeRuntime || {};
+      const activeLayers = c.enabled ? (c.enablePwshGuard ? 6 : 5) : 0;
+      const layerBigEl = document.getElementById('layerBig');
+      if (layerBigEl) layerBigEl.textContent = String(activeLayers);
+      const stLayersEl = document.getElementById('stLayers');
+      if (stLayersEl) stLayersEl.textContent = String(activeLayers);
+      const layerBarEl = document.getElementById('layerBar');
+      if (layerBarEl) layerBarEl.style.width = Math.round((activeLayers / 6) * 100) + '%';
+      const plEnEl = document.getElementById('pl-en');
+      if (plEnEl) plEnEl.textContent = c.enabled ? (c.sandboxMode || 'workspace-write') : 'disabled';
+      document.getElementById('fc-en')?.classList.toggle('is-on', Boolean(c.enabled));
+      document.getElementById('fc-pw')?.classList.toggle('is-on', Boolean(c.enablePwshGuard));
+      document.getElementById('fc-pr')?.classList.toggle('is-on', Boolean(c.enablePromptInjection));
+      document.getElementById('fc-cn')?.classList.toggle('is-on', Boolean(c.mirrorCn));
       document.getElementById('telDistro').textContent = c.distro + (c.username ? ' · ' + c.username : '') + ' · ' + (c.environmentProfile || 'standard');
       document.getElementById('telWs').textContent = c.workspaceRoot;
       document.getElementById('telNode').textContent = 'Host ' + (nr.hostNodeVersion || '-') + (nr.wslNodeVersion ? (' / WSL ' + nr.wslNodeVersion) : ' (DSH 进程共用)');
@@ -771,7 +798,7 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
           'bash ~/.local/share/dsh-wsl-sandbox/runner/packages/bootstrap/provision-wsl.sh --disable-automount\\n' +
           '# 如需一键还原原厂 /etc/wsl.conf：\\n' +
           'bash ~/.local/share/dsh-wsl-sandbox/runner/packages/bootstrap/provision-wsl.sh --restore-configs\\n' +
-          '# 在 Windows PowerShell 中仅重启当前发行版（切勿用 wsl --shutdown 以免关掉其他 WSL 会话）：\\n' +
+          '# 在 PowerShell 7 (pwsh) 中仅重启当前发行版（切勿用 wsl --shutdown 以免关掉其他 WSL 会话）：\\n' +
           'wsl.exe --terminate ' + c.distro;
       }
 
@@ -840,7 +867,7 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
         transportMode: document.getElementById('in-transport').value,
         distro: document.getElementById('in-distro').value.trim(),
         environmentProfile: document.getElementById('in-profile').value,
-        username: document.getElementById('in-user').value.trim() || undefined,
+        username: document.getElementById('in-user').value.trim(),
         workspaceRoot: document.getElementById('in-ws').value.trim(),
         runnerPath: document.getElementById('in-runner').value.trim(),
         approvalTimeoutMs: Number(document.getElementById('in-ttl').value) || 60000,
@@ -864,14 +891,29 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
       return decide(id, decision, g ? g.value.trim() : undefined);
     }
     async function decide(id, decision, guidance) {
-      await api('POST', '/wsl-sandbox/api/approvals/' + encodeURIComponent(id) + '/decide', {
+      const r = await api('POST', '/wsl-sandbox/api/approvals/' + encodeURIComponent(id) + '/decide', {
         decision, guidance
       });
+      if (!r || !r.ok) {
+        msg('审批操作失败: ' + ((r && r.error && r.error.message) || '未知错误'));
+        return;
+      }
       loadStatus(false);
     }
-    async function clearSessionRules() { await api('DELETE', '/wsl-sandbox/api/session-rules'); msg('已清空会话规则。'); loadStatus(); }
-    async function emergencyKill() { await api('POST', '/wsl-sandbox/api/session/invalidate'); msg('已仅熔断当前 DSH 会话内的沙箱进程组（不影响其他会话或人工 WSL 终端）。'); loadStatus(); }
-    async function clearCache() { await api('POST', '/wsl-sandbox/api/cache/clear'); msg('已清理 WSL 包管理器缓存。'); }
+    async function clearSessionRules() {
+      const r = await api('DELETE', '/wsl-sandbox/api/session-rules');
+      msg(r && r.ok ? '已清空会话规则。' : ('清空规则失败: ' + ((r && r.error && r.error.message) || '未知错误')));
+      loadStatus();
+    }
+    async function emergencyKill() {
+      const r = await api('POST', '/wsl-sandbox/api/session/invalidate');
+      msg(r && r.ok ? '已仅熔断当前 DSH 会话内的沙箱进程组（不影响其他会话或人工 WSL 终端）。' : ('熔断失败: ' + ((r && r.error && r.error.message) || '未知错误')));
+      loadStatus();
+    }
+    async function clearCache() {
+      const r = await api('POST', '/wsl-sandbox/api/cache/clear');
+      msg(r && r.ok ? '已清理 WSL 包管理器缓存。' : ('清理缓存失败: ' + ((r && r.error && r.error.message) || '未知错误')));
+    }
     async function upsertAgents() { const r = await api('POST', '/wsl-sandbox/api/agents-md', {}); msg(r.ok ? ('已更新 ' + r.filePath) : '更新失败'); }
     async function addShare() {
       const alias = document.getElementById('sh-alias').value.trim();
@@ -1033,7 +1075,11 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
       }
       loadStatus(false);
     }
-    async function delShare(id) { await api('DELETE', '/wsl-sandbox/api/advanced/shares/' + encodeURIComponent(id)); msg('已取消挂载并仅终止当前会话的旧沙箱进程。'); loadStatus(false); }
+    async function delShare(id) {
+      const r = await api('DELETE', '/wsl-sandbox/api/advanced/shares/' + encodeURIComponent(id));
+      msg(r && r.ok ? '已取消挂载并仅终止当前会话的旧沙箱进程。' : ('取消挂载失败: ' + ((r && r.error && r.error.message) || '未知错误')));
+      loadStatus(false);
+    }
     async function saveDevices() {
       const nodes = document.getElementById('dev-list').value.split(',').map(s => s.trim()).filter(Boolean).map(p => ({ path: p }));
       const r = await api('PUT', '/wsl-sandbox/api/advanced/devices', { deviceNodes: nodes });
@@ -1097,7 +1143,7 @@ wsl.exe --terminate &lt;当前发行版&gt;</pre>
         d.tools.map(t => '<tr><td class="dsh-wsl-sbx-mono">' + esc(t.name) + '</td><td>' + esc(t.tier) + '</td><td class="dsh-wsl-sbx-mono">' + esc(t.version || '-') + '</td><td>' + (t.present ? '就绪' : '未安装') + '</td></tr>').join('') +
         '</tbody></table>';
     }
-    loadStatus(true).then(() => { refreshBackups(); refreshDistros(false); });
+    loadStatus(true).then(() => { refreshBackups(); });
     setInterval(function () {
       if (document.hidden) return;
       loadStatus(false);

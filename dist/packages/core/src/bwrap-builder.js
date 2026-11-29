@@ -310,11 +310,26 @@ export function buildBwrapArgs(input                 )                   {
   }
 
   // /etc/resolv.conf dangling symlink fix: keep /run & /mnt completely empty while binding
-  // resolved resolv.conf in allowlist-proxy mode, or masking empty in offline mode.
+  // resolved resolv.conf in allowlist-proxy mode, or masking resolvable/regular resolv.conf empty in offline mode.
   const resolvKind = lstatKind('/etc/resolv.conf');
   if (input.networkMode === 'offline') {
-    if (resolvKind === 'file' || resolvKind === 'symlink') {
+    if (resolvKind === 'file') {
       args.push('--ro-bind', emptyMask, '/etc/resolv.conf');
+    } else if (resolvKind === 'symlink') {
+      // Avoid crashing bwrap on a dangling /etc/resolv.conf symlink under read-only /etc;
+      // if target does not resolve, the broken link stays unresolvable under tmpfs /run & /mnt anyway.
+      let targetExists = exists('/etc/resolv.conf');
+      if (!targetExists) {
+        try {
+          const resolved = realpath('/etc/resolv.conf');
+          targetExists = resolved !== '/etc/resolv.conf' && exists(resolved);
+        } catch {
+          targetExists = false;
+        }
+      }
+      if (targetExists) {
+        args.push('--ro-bind', emptyMask, '/etc/resolv.conf');
+      }
     }
   } else if (resolvKind === 'file' || resolvKind === 'symlink' || exists('/etc/resolv.conf')) {
     try {
@@ -328,6 +343,12 @@ export function buildBwrapArgs(input                 )                   {
   }
 
   // 4. Mask any extra non-/run, non-/tmp, non-/mnt high-risk sockets (e.g. custom SSH_AUTH_SOCK, agent.sock)
+  const isTmpfsHiddenPrefix = (p        )          =>
+    p.startsWith('/tmp/') ||
+    p.startsWith('/var/tmp/') ||
+    p.startsWith('/mnt/') ||
+    p.startsWith('/run/') ||
+    p.startsWith('/var/run/');
   const maskedSockets = discoverSocketsToMask(
     { ...process.env, ...input.env },
     input.extraSocketsToMask ?? [],
@@ -336,13 +357,16 @@ export function buildBwrapArgs(input                 )                   {
     effectiveHome,
   );
   for (const sock of maskedSockets) {
-    if (
-      sock.startsWith('/tmp/') ||
-      sock.startsWith('/mnt/') ||
-      sock.startsWith('/run/') ||
-      sock.startsWith('/var/run/')
-    ) {
+    if (isTmpfsHiddenPrefix(sock)) {
       continue; // already hidden under fresh empty tmpfs
+    }
+    if (lstatKind(sock) === 'symlink') {
+      try {
+        const symTarget = realpath(sock);
+        if (isTmpfsHiddenPrefix(symTarget)) continue;
+      } catch {
+        continue;
+      }
     }
     args.push('--ro-bind', emptyMask, sock);
   }
@@ -361,6 +385,26 @@ export function buildBwrapArgs(input                 )                   {
       input.workspaceRoot === p ||
       input.workspaceRoot.startsWith(p + '/') ||
       (Boolean(input.cacheDir) && (input.cacheDir === p || input.cacheDir .startsWith(p + '/')));
+
+    const emitMaskedDirWithRuntimeRebind = (maskTarget        , relDir        )       => {
+      args.push('--tmpfs', maskTarget);
+      if (relDir === '.dsh') {
+        const runtimePath = posix.join(maskTarget, 'runtime');
+        if (statKind(runtimePath) === 'dir') {
+          let runtimeReal = runtimePath;
+          try {
+            runtimeReal = realpath(runtimePath);
+          } catch {
+            runtimeReal = runtimePath;
+          }
+          if (exists(runtimeReal)) {
+            args.push('--ro-bind', runtimeReal, runtimePath);
+            args.push('--remount-ro', runtimePath);
+          }
+        }
+      }
+      args.push('--remount-ro', maskTarget);
+    };
 
     for (const relDir of SENSITIVE_HOME_CONFIG_DIRS) {
       const target = posix.join(effectiveHome, relDir);
@@ -381,12 +425,12 @@ export function buildBwrapArgs(input                 )                   {
           resolved !== effectiveHome &&
           !isHiddenTmpfs(resolved)
         ) {
-          args.push('--tmpfs', resolved, '--remount-ro', resolved);
+          emitMaskedDirWithRuntimeRebind(resolved, relDir);
           maskedConfigPaths.push(resolved);
         }
         maskedConfigPaths.push(target);
       } else {
-        args.push('--tmpfs', target, '--remount-ro', target);
+        emitMaskedDirWithRuntimeRebind(target, relDir);
         maskedConfigPaths.push(target);
       }
     }
