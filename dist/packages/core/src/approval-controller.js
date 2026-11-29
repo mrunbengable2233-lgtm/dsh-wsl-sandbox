@@ -81,6 +81,7 @@ import { failSandbox } from './errors.js';
 
                                             
                           
+                                   
                                         
                                                            
  
@@ -160,6 +161,7 @@ function prefixKey(prefix                   )         {
  */
 export class ApprovalController {
                    ttlMs        ;
+                   getTtlMsFn               ;
                    reviewer                    ;
                    onAudit                                        ;
 
@@ -176,8 +178,22 @@ export class ApprovalController {
       failSandbox('INVALID_SETUP', `Invalid approval ttlMs: ${ttlMs}`);
     }
     this.ttlMs = ttlMs;
+    this.getTtlMsFn = options.getTtlMs;
     this.reviewer = options.reviewer;
     this.onAudit = options.onAudit;
+  }
+
+          resolveTtlMs()         {
+    if (!this.getTtlMsFn) return this.ttlMs;
+    try {
+      const dynamic = this.getTtlMsFn();
+      if (Number.isSafeInteger(dynamic) && dynamic >= 1 && dynamic <= 600_000) {
+        return dynamic;
+      }
+    } catch {
+      // ignore invalid dynamic TTL provider
+    }
+    return this.ttlMs;
   }
 
   getGeneration()         {
@@ -307,8 +323,8 @@ export class ApprovalController {
       Boolean(action.suggestedPrefix && action.suggestedPrefix.length > 0 && !isBannedPrefix(action.suggestedPrefix));
 
     const controller = new AbortController();
+    const ttlMs = this.resolveTtlMs();
     const nowWall = Date.now();
-    const deadlinePerf = performance.now() + this.ttlMs;
 
     const envelope                          = Object.freeze({
       requestId,
@@ -316,7 +332,7 @@ export class ApprovalController {
       binding: bound,
       action,
       createdAtMs: nowWall,
-      expiresAtMs: nowWall + this.ttlMs,
+      expiresAtMs: nowWall + ttlMs,
       allowSessionRuleOption,
       signal: controller.signal,
     });
@@ -348,7 +364,7 @@ export class ApprovalController {
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort(new Error('REVIEW_TIMEOUT'));
-    }, this.ttlMs);
+    }, ttlMs);
     timer.unref?.();
 
     let answer                                                 ;
@@ -424,7 +440,7 @@ export class ApprovalController {
         outcome: 'timeout',
         timestamp: new Date().toISOString(),
       });
-      failSandbox('REVIEW_TIMEOUT', `Approval timed out after ${this.ttlMs}ms`);
+      failSandbox('REVIEW_TIMEOUT', `Approval timed out after ${ttlMs}ms`);
     }
 
     if (!answer || answer.requestId !== requestId || answer.actionHash !== actionHash) {
@@ -461,8 +477,9 @@ export class ApprovalController {
       // Enforce BOTH hardware-device ban AND BANNED_PREFIX_SUGGESTIONS!
       if (
         allowSessionRuleOption &&
-        candidatePrefix &&
+        Array.isArray(candidatePrefix) &&
         candidatePrefix.length > 0 &&
+        candidatePrefix.every((t) => typeof t === 'string' && t.trim().length > 0) &&
         !isBannedPrefix(candidatePrefix)
       ) {
         this.sessionPrefixes.add(prefixKey(candidatePrefix));
@@ -485,7 +502,7 @@ export class ApprovalController {
           timestamp: new Date().toISOString(),
         });
       }
-      return makeTicket(deadlinePerf);
+      return makeTicket(performance.now() + ttlMs);
     }
 
     if (answer.decision === 'allow-once') {
@@ -497,7 +514,7 @@ export class ApprovalController {
         outcome: 'allowed-once',
         timestamp: new Date().toISOString(),
       });
-      return makeTicket(deadlinePerf);
+      return makeTicket(performance.now() + ttlMs);
     }
 
     this.recordAudit({

@@ -27,7 +27,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
     rightTabTitle: "WSL 2 沙箱",
     guideTitle: "WSL 2 内核隔离与审批面板",
     guideDesc: "查看实时沙箱绑定状态、待处理人工审批队列，并按需扫描本机 WSL 2 发行版。",
-    introTitle: "WSL 2 内核隔离执行后端 (v0.3.0)",
+    introTitle: "WSL 2 内核隔离执行后端 (v0.4.0)",
     introSummary: "默认将 AI 代码读写、构建与命令执行隔离在 WSL 2 原生 Linux 命名空间内（bwrap + seccomp-bpf + UDS 白名单代理），自动遮蔽 Windows 全盘 (/mnt) 与宿主机敏感凭证 (~/.dsh / ~/.ssh)，并在宿主 PowerShell/CMD 层提供基于微软官方 AST 的单壳防呆守卫与物理硬件单次人工审批锁。",
     apply: "应用",
     reset: "还原",
@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
     rightTabTitle: "WSL 2 Sandbox",
     guideTitle: "WSL 2 Sandbox & Approvals",
     guideDesc: "Inspect live sandbox binding, resolve pending human approvals, and trigger on-demand WSL distro discovery.",
-    introTitle: "WSL 2 Kernel-Isolated Execution Backend (v0.3.0)",
+    introTitle: "WSL 2 Kernel-Isolated Execution Backend (v0.4.0)",
     introSummary: "Confines agent code edits, builds, and shell commands inside a WSL 2 Linux namespace (bwrap + seccomp-bpf + UDS allowlist proxy), masks Windows drives (/mnt) and sensitive host credentials (~/.dsh / ~/.ssh), and enforces official Microsoft PowerShell AST dialect guards plus single-shot hardware approval locks.",
     apply: "Apply",
     reset: "Reset",
@@ -313,6 +313,8 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
       var _logStats = useState(null), logStats = _logStats[0], setLogStats = _logStats[1];
       var _logLvl = useState("info"), logLvl = _logLvl[0], setLogLvl = _logLvl[1];
       var _logQ = useState(""), logQ = _logQ[0], setLogQ = _logQ[1];
+      var _debouncedLogQ = useState(""), debouncedLogQ = _debouncedLogQ[0], setDebouncedLogQ = _debouncedLogQ[1];
+      var mountedRef = useState({ current: true })[0];
       var _doc = useState(null), doc = _doc[0], setDoc = _doc[1];
       var _notice = useState(""), notice = _notice[0], setNotice = _notice[1];
       var _unavail = useState(false), unavail = _unavail[0], setUnavail = _unavail[1];
@@ -335,28 +337,35 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
         });
       }, []);
 
+      useEffect(function () {
+        var timer = setTimeout(function () { setDebouncedLogQ(logQ); }, 250);
+        return function () { clearTimeout(timer); };
+      }, [logQ]);
+
       var loadBackups = useCallback(function () {
         apiFetch("GET", "/wsl-sandbox/api/wsl-config/backups")
           .then(function (r) {
+            if (!mountedRef.current) return;
             if (r && r.ok) {
               setBkItems(r.items || []);
               if (!bkDirty && r.backupDir) setBkDir(r.backupDir);
             }
           })
           .catch(function () {});
-      }, [bkDirty]);
+      }, [bkDirty, mountedRef]);
 
       var loadLogs = useCallback(function () {
-        var qs = "?level=" + encodeURIComponent(logLvl) + (logQ ? "&search=" + encodeURIComponent(logQ) : "") + "&limit=150";
+        var qs = "?level=" + encodeURIComponent(logLvl) + (debouncedLogQ ? "&search=" + encodeURIComponent(debouncedLogQ) : "") + "&limit=150";
         apiFetch("GET", "/wsl-sandbox/api/logs" + qs)
           .then(function (r) {
+            if (!mountedRef.current) return;
             if (r && r.ok) {
               setLogs(r.entries || []);
               setLogStats(r.stats || null);
             }
           })
           .catch(function () {});
-      }, [logLvl, logQ]);
+      }, [logLvl, debouncedLogQ, mountedRef]);
 
       var reload = useCallback(function (forceCfg) {
         var shouldSyncCfg = forceCfg === true || !cfgDirty;
@@ -366,6 +375,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           apiFetch("GET", "/wsl-sandbox/api/audit")
         ])
           .then(function (res) {
+            if (!mountedRef.current) return;
             if (res[0] && res[0].ok) {
               setUnavail(false);
               setInitialized(res[0].initialized !== false);
@@ -388,13 +398,15 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
             }
           })
           .catch(function () {
+            if (!mountedRef.current) return;
             setUnavail(true);
           });
-      }, [bkDirty, bkDir, bsInitRef, cfgDirty]);
+      }, [bkDirty, bkDir, bsInitRef, cfgDirty, mountedRef]);
 
       var loadDistros = useCallback(function (notify) {
         apiFetch("GET", "/wsl-sandbox/api/distros")
           .then(function (r) {
+            if (!mountedRef.current) return;
             if (r && r.ok) {
               var usable = (r.distros || []).filter(function (d) { return !d.isInternalContainer; });
               setDistros(usable);
@@ -403,10 +415,14 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
               }
             }
           })
-          .catch(function () {});
-      }, [isEn]);
+          .catch(function (err) {
+            if (!mountedRef.current) return;
+            if (notify) setNotice((isEn ? "Scan error: " : "探测失败: ") + (err && err.message ? err.message : String(err)));
+          });
+      }, [isEn, mountedRef]);
 
       useEffect(function () {
+        mountedRef.current = true;
         reload();
         loadBackups();
         var unsub = uiCtrl.subscribeStatusChanged(function () { reload(true); });
@@ -416,10 +432,11 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           if (tab === "logs") loadLogs();
         }, 5000);
         return function () {
+          mountedRef.current = false;
           unsub();
           clearInterval(timer);
         };
-      }, [reload, loadBackups, tab, loadLogs]);
+      }, [reload, loadBackups, tab, loadLogs, mountedRef]);
 
       useEffect(function () {
         if (tab === "logs") loadLogs();
@@ -433,11 +450,17 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
         setCfg(next);
       }
 
+      function handleApiErr(err) {
+        if (!mountedRef.current) return;
+        setNotice((isEn ? "Request failed: " : "操作失败: ") + (err && err.message ? err.message : String(err)));
+      }
+
       function selectDiscoveredDistro(name) {
         if (!name || !cfg) return;
         updateField("distro", name);
         apiFetch("GET", "/wsl-sandbox/api/distros?probeDistro=" + encodeURIComponent(name))
           .then(function (r) {
+            if (!mountedRef.current) return;
             if (r && r.ok && r.probedUser) {
               if (r.probedUser.uid === 0) {
                 setNotice("警告: " + name + " 默认用户为 root (UID 0)，请先配置非 root 用户。");
@@ -454,7 +477,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
               }
             }
           })
-          .catch(function () {});
+          .catch(handleApiErr);
       }
 
       function saveConfig() {
@@ -464,9 +487,10 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           transportMode: cfg.transportMode,
           distro: cfg.distro,
           environmentProfile: cfg.environmentProfile || "standard",
-          username: cfg.username || undefined,
+          username: typeof cfg.username === "string" ? cfg.username.trim() : "",
           workspaceRoot: cfg.workspaceRoot,
           runnerPath: cfg.runnerPath,
+          wslNodePath: cfg.wslNodePath || "auto",
           sandboxMode: cfg.sandboxMode,
           approvalPolicyMode: cfg.approvalPolicyMode,
           approvalTimeoutMs: Number(cfg.approvalTimeoutMs) || 60000,
@@ -480,6 +504,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           unmaskedEnvWorkspaces: cfg.unmaskedEnvWorkspaces || [],
           backupDir: bkDir || cfg.backupDir
         }).then(function (r) {
+          if (!mountedRef.current) return;
           if (r && r.ok) {
             setBkDirty(false);
             setCfgDirty(false);
@@ -489,34 +514,47 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           } else {
             setNotice((isEn ? "Save failed: " : "保存失败: ") + ((r && r.error && r.error.message) || ""));
           }
-        });
+        }).catch(handleApiErr);
       }
 
       function killAll() {
-        apiFetch("POST", "/wsl-sandbox/api/session/invalidate", {}).then(function () {
-          setNotice(isEn ? "Terminated active DSH sandbox process group." : "已仅熔断当前 DSH 会话的沙箱进程组（不影响其他会话或人工 WSL 终端）。");
-          reload();
-        });
+        apiFetch("POST", "/wsl-sandbox/api/session/invalidate", {}).then(function (r) {
+          if (!mountedRef.current) return;
+          if (r && r.ok) {
+            setNotice(isEn ? "Terminated active DSH sandbox process group." : "已仅熔断当前 DSH 会话的沙箱进程组（不影响其他会话或人工 WSL 终端）。");
+            reload();
+          } else {
+            setNotice((isEn ? "Emergency kill failed: " : "熔断强杀失败: ") + ((r && r.error && r.error.message) || ""));
+          }
+        }).catch(handleApiErr);
       }
 
       function decide(id, decision, guidance) {
         apiFetch("POST", "/wsl-sandbox/api/approvals/" + encodeURIComponent(id) + "/decide", {
           decision: decision,
           guidance: guidance
-        }).then(function () {
+        }).then(function (r) {
+          if (!mountedRef.current) return;
+          if (!r || !r.ok) {
+            setNotice((isEn ? "Approval failed: " : "审批失败: ") + ((r && r.error && r.error.message) || ""));
+            return;
+          }
           uiCtrl.notifyStatusChanged();
           reload();
-        });
+        }).catch(handleApiErr);
       }
 
       function runDoctor() {
         setNotice(isEn ? "Running WSL kernel & toolchain doctor..." : "正在按所选档位执行 WSL 内核与工具链自检...");
         apiFetch("GET", "/wsl-sandbox/api/doctor").then(function (r) {
+          if (!mountedRef.current) return;
           if (r && r.ok) {
             setDoc(r.report);
             setNotice((isEn ? "Doctor finished: " : "内核体检已完成 (") + (r.report.selectedProfile || "standard") + "): " + String(r.report.verdict || "").toUpperCase());
+          } else {
+            setNotice((isEn ? "Doctor failed: " : "内核体检失败: ") + ((r && r.error && r.error.message) || ""));
           }
-        });
+        }).catch(handleApiErr);
       }
 
       function quickMountShare() {
@@ -525,6 +563,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           alias: qAlias,
           mode: qMode
         }).then(function (r) {
+          if (!mountedRef.current) return;
           if (r && r.ok) {
             setQPath("");
             setQAlias("");
@@ -533,18 +572,24 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           } else {
             setNotice("挂载拦截: " + ((r && r.error && r.error.message) || ""));
           }
-        });
+        }).catch(handleApiErr);
       }
 
       function revokeShare(id) {
-        apiFetch("DELETE", "/wsl-sandbox/api/advanced/shares/" + encodeURIComponent(id)).then(function () {
-          setNotice("已取消挂载并仅清理当前会话的旧沙箱进程。");
-          reload();
-        });
+        apiFetch("DELETE", "/wsl-sandbox/api/advanced/shares/" + encodeURIComponent(id)).then(function (r) {
+          if (!mountedRef.current) return;
+          if (r && r.ok) {
+            setNotice("已取消挂载并仅清理当前会话的旧沙箱进程。");
+            reload();
+          } else {
+            setNotice((isEn ? "Revoke failed: " : "取消挂载失败: ") + ((r && r.error && r.error.message) || ""));
+          }
+        }).catch(handleApiErr);
       }
 
       function backupWslConfigs() {
         apiFetch("POST", "/wsl-sandbox/api/wsl-config/backup", { backupDir: bkDir || undefined }).then(function (r) {
+          if (!mountedRef.current) return;
           if (r && r.ok) {
             setBkDirty(false);
             setBkDir(r.backupDir || bkDir);
@@ -553,11 +598,12 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           } else {
             setNotice("备份失败: " + ((r && r.error && r.error.message) || ""));
           }
-        });
+        }).catch(handleApiErr);
       }
 
       function pickBackupDir() {
         apiFetch("POST", "/wsl-sandbox/api/wsl-config/pick-dir", {}).then(function (r) {
+          if (!mountedRef.current) return;
           if (r && r.ok && r.selectedDir) {
             setBkDirty(false);
             setBkDir(r.selectedDir);
@@ -567,14 +613,19 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           } else if (r && r.message) {
             setNotice(r.message);
           }
-        });
+        }).catch(handleApiErr);
       }
 
       function clearAllLogs() {
-        apiFetch("DELETE", "/wsl-sandbox/api/logs").then(function () {
-          setNotice(isEn ? "Logs cleared." : "已清空内存与本地轮转日志。");
-          loadLogs();
-        });
+        apiFetch("DELETE", "/wsl-sandbox/api/logs").then(function (r) {
+          if (!mountedRef.current) return;
+          if (r && r.ok) {
+            setNotice(isEn ? "Logs cleared." : "已清空内存与本地轮转日志。");
+            loadLogs();
+          } else {
+            setNotice((isEn ? "Clear logs failed: " : "清空日志失败: ") + ((r && r.error && r.error.message) || ""));
+          }
+        }).catch(handleApiErr);
       }
 
       function openInExplorer(targetPath, selectFile) {
@@ -583,18 +634,25 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           backupDir: bkDir || undefined,
           selectFile: Boolean(selectFile)
         }).then(function (r) {
+          if (!mountedRef.current) return;
           setNotice(r && r.ok ? "已拉起资源管理器: " + (r.explorerArgs ? r.explorerArgs.join(" ") : r.targetPath) : "打开失败");
-        });
+        }).catch(handleApiErr);
       }
 
       function fetchBootstrapPreview(notify) {
         var qs = bsDistro ? ("?distro=" + encodeURIComponent(bsDistro)) : "";
         return apiFetch("GET", "/wsl-sandbox/api/bootstrap-preview" + qs).then(function (r) {
+          if (!mountedRef.current) return r;
           if (r && r.ok) {
             setBsPreview(r);
             if (notify) setNotice(isEn ? "Loaded script sources and SHA-256 checksums." : "已加载安装脚本源码与 SHA-256 哈希（零子进程调用）。");
+          } else if (notify) {
+            setNotice((isEn ? "Preview failed: " : "预览加载失败: ") + ((r && r.error && r.error.message) || ""));
           }
           return r;
+        }).catch(function (err) {
+          handleApiErr(err);
+          return null;
         });
       }
 
@@ -603,6 +661,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           action: open ? "open" : "close",
           targetDistro: bsDistro || undefined
         }).then(function (r) {
+          if (!mountedRef.current) return;
           if (r && r.ok) {
             setBsState(r.bootstrap || null);
             if (open) {
@@ -621,7 +680,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           } else {
             setNotice((isEn ? "Failed: " : "引导通道操作失败: ") + ((r && r.error && r.error.message) || ""));
           }
-        });
+        }).catch(handleApiErr);
       }
 
       function triggerOpenOobe() {
@@ -1242,16 +1301,20 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
       var _initialized = useState(false), initialized = _initialized[0], setInitialized = _initialized[1];
       var _pending = useState([]), pending = _pending[0], setPending = _pending[1];
       var overlayInitRef = useState({ autoChecked: false, distroSynced: false })[0];
+      var oobeDirtyRef = useState({ dirty: false })[0];
+      var overlayMountedRef = useState({ current: true })[0];
+      var closeTimerRef = useState({ id: null })[0];
 
       useEffect(function () {
         return uiCtrl.subscribeOobe(function (v) {
           setOpen(v);
           if (v) {
+            oobeDirtyRef.dirty = false;
             setStep(1);
             setStatusMsg("");
           }
         });
-      }, []);
+      }, [oobeDirtyRef]);
 
       var pollStatusAndApprovals = useCallback(function () {
         Promise.all([
@@ -1259,17 +1322,19 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           apiFetch("GET", "/wsl-sandbox/api/approvals")
         ])
           .then(function (res) {
+            if (!overlayMountedRef.current) return;
             var st = res[0];
             var ap = res[1];
             if (st && st.ok) {
               setInitialized(Boolean(st.initialized));
-              if (st.config) {
+              if (st.config && !oobeDirtyRef.dirty) {
                 if (!overlayInitRef.distroSynced && st.config.distro) {
                   overlayInitRef.distroSynced = true;
                   setDistro(st.config.distro);
                 }
                 if (st.config.environmentProfile) setProfile(st.config.environmentProfile);
                 if (st.config.mirrorCn !== undefined) setMirrorCn(Boolean(st.config.mirrorCn));
+                if (st.config.upstreamProxy !== undefined) setProxy(st.config.upstreamProxy || "");
               }
               if (!overlayInitRef.autoChecked) {
                 overlayInitRef.autoChecked = true;
@@ -1283,9 +1348,10 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
             }
           })
           .catch(function () {});
-      }, [overlayInitRef]);
+      }, [overlayInitRef, oobeDirtyRef, overlayMountedRef]);
 
       useEffect(function () {
+        overlayMountedRef.current = true;
         pollStatusAndApprovals();
         var unsub = uiCtrl.subscribeStatusChanged(pollStatusAndApprovals);
         var timer = setInterval(function () {
@@ -1293,16 +1359,22 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           pollStatusAndApprovals();
         }, 5000);
         return function () {
+          overlayMountedRef.current = false;
           unsub();
           clearInterval(timer);
+          if (closeTimerRef.id !== null) {
+            clearTimeout(closeTimerRef.id);
+            closeTimerRef.id = null;
+          }
         };
-      }, [pollStatusAndApprovals]);
+      }, [pollStatusAndApprovals, overlayMountedRef, closeTimerRef]);
 
       function scanLocalDistros() {
         setScanning(true);
         setStatusMsg(isEn ? "Scanning registered WSL 2 distros..." : "正在按需扫描本机 WSL 2 发行版...");
         apiFetch("GET", "/wsl-sandbox/api/distros")
           .then(function (r) {
+            if (!overlayMountedRef.current) return;
             setScanning(false);
             if (r && r.ok) {
               var list = (r.distros || []).filter(function (d) { return !d.isInternalContainer; });
@@ -1320,6 +1392,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
             }
           })
           .catch(function (err) {
+            if (!overlayMountedRef.current) return;
             setScanning(false);
             setStatusMsg((isEn ? "Scan error: " : "探测异常: ") + (err && err.message ? err.message : String(err)));
           });
@@ -1330,8 +1403,10 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
         var qs =
           "?distro=" + encodeURIComponent(distro || "Ubuntu-24.04") +
           "&profile=" + encodeURIComponent(profile || "standard") +
-          "&mirror=" + encodeURIComponent(mirror);
+          "&mirror=" + encodeURIComponent(mirror) +
+          (proxy ? ("&proxy=" + encodeURIComponent(proxy)) : "");
         apiFetch("GET", "/wsl-sandbox/api/bootstrap-preview" + qs).then(function (r) {
+          if (!overlayMountedRef.current) return;
           if (r && r.ok) {
             setPreview(r);
             setStep(2);
@@ -1339,6 +1414,9 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           } else {
             setStatusMsg((isEn ? "Preview failed: " : "加载脚本预览失败: ") + ((r && r.error && r.error.message) || ""));
           }
+        }).catch(function (err) {
+          if (!overlayMountedRef.current) return;
+          setStatusMsg((isEn ? "Preview error: " : "加载脚本预览异常: ") + (err && err.message ? err.message : String(err)));
         });
       }
 
@@ -1348,6 +1426,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           action: "open",
           targetDistro: target
         }).then(function (r) {
+          if (!overlayMountedRef.current) return;
           if (!r || !r.ok) {
             setStatusMsg((isEn ? "Failed opening channel: " : "开启受控通道失败: ") + ((r && r.error && r.error.message) || ""));
             return;
@@ -1360,6 +1439,8 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
             upstreamProxy: proxy,
             enableNow: false
           }).then(function () {
+            if (!overlayMountedRef.current) return;
+            oobeDirtyRef.dirty = false;
             var promptTxt = (preview && preview.recommendedSessionPrompt) ||
               ("请按照 dsh-wsl-env-setup 四步安全协议协助完成目标 WSL 2 发行版「" + (target || "Ubuntu-24.04") + "」的环境初始化。");
             copyClipboardText(promptTxt);
@@ -1367,18 +1448,31 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
               ? "20m AI bootstrap channel opened & prompt copied! Switching to chat so you can paste."
               : "已开启 20 分钟 AI 受控引导通道并复制四步指令，正在关闭向导并返回对话，直接粘贴发送即可。");
             uiCtrl.notifyStatusChanged();
-            setTimeout(function () {
+            if (closeTimerRef.id !== null) {
+              clearTimeout(closeTimerRef.id);
+            }
+            closeTimerRef.id = setTimeout(function () {
+              closeTimerRef.id = null;
+              if (!overlayMountedRef.current) return;
               uiCtrl.setOobeOpen(false);
               uiCtrl.backToChat();
             }, 600);
+          }).catch(function (err) {
+            if (!overlayMountedRef.current) return;
+            setStatusMsg((isEn ? "OOBE save error: " : "保存向导状态失败: ") + (err && err.message ? err.message : String(err)));
           });
+        }).catch(function (err) {
+          if (!overlayMountedRef.current) return;
+          setStatusMsg((isEn ? "Channel error: " : "开启受控通道异常: ") + (err && err.message ? err.message : String(err)));
         });
       }
 
       function verifyManualReload() {
         apiFetch("POST", "/wsl-sandbox/api/bootstrap-session", { action: "reload" }).then(function () {
           apiFetch("GET", "/wsl-sandbox/api/status").then(function (st) {
+            if (!overlayMountedRef.current) return;
             if (st && st.ok && st.initialized) {
+              oobeDirtyRef.dirty = false;
               setInitialized(true);
               setStatusMsg(isEn ? "Detected completed setup! Sandbox is ready." : "已检测到落盘安装清单，WSL 2 沙箱配置已就绪！");
               uiCtrl.notifyStatusChanged();
@@ -1387,14 +1481,25 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
                 ? "install-manifest.json not detected yet. Finish running install-dsh-plugin.ps1 first."
                 : "尚未检测到 install-manifest.json，请先在 PowerShell 7 终端执行上方安装命令后再点此校验。");
             }
+          }).catch(function (err) {
+            if (!overlayMountedRef.current) return;
+            setStatusMsg((isEn ? "Status check error: " : "检测状态失败: ") + (err && err.message ? err.message : String(err)));
           });
+        }).catch(function (err) {
+          if (!overlayMountedRef.current) return;
+          setStatusMsg((isEn ? "Reload error: " : "重载配置失败: ") + (err && err.message ? err.message : String(err)));
         });
       }
 
       function dismissOobe() {
         apiFetch("POST", "/wsl-sandbox/api/oobe", { action: "dismiss" }).then(function () {
+          if (!overlayMountedRef.current) return;
+          oobeDirtyRef.dirty = false;
           uiCtrl.setOobeOpen(false);
           uiCtrl.notifyStatusChanged();
+        }).catch(function (err) {
+          if (!overlayMountedRef.current) return;
+          setStatusMsg((isEn ? "Dismiss error: " : "关闭向导失败: ") + (err && err.message ? err.message : String(err)));
         });
       }
 
@@ -1402,8 +1507,12 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
         apiFetch("POST", "/wsl-sandbox/api/approvals/" + encodeURIComponent(requestId) + "/decide", {
           decision: decision
         }).then(function () {
+          if (!overlayMountedRef.current) return;
           uiCtrl.notifyStatusChanged();
           pollStatusAndApprovals();
+        }).catch(function (err) {
+          if (!overlayMountedRef.current) return;
+          setStatusMsg((isEn ? "Approval error: " : "审批请求失败: ") + (err && err.message ? err.message : String(err)));
         });
       }
 
@@ -1478,7 +1587,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
                           style: { flex: "1", minWidth: "220px" },
                           placeholder: "例如 Ubuntu-24.04 / Debian / AI workspace",
                           value: distro,
-                          onChange: function (e) { setDistro(e.target.value); }
+                          onChange: function (e) { oobeDirtyRef.dirty = true; setDistro(e.target.value); }
                         }),
                         h("button", { className: "dsh-wsl-native-btn dsh-wsl-native-btn-pri", disabled: scanning, onClick: scanLocalDistros }, scanning ? (isEn ? "Scanning..." : "扫描中...") : (isEn ? "Scan WSL 2 Distros" : "扫描本机 WSL 发行版"))
                       ),
@@ -1494,7 +1603,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
                                   key: d.name,
                                   className: "dsh-wsl-native-btn" + (sel ? " dsh-wsl-native-btn-pri" : ""),
                                   style: { padding: "4px 10px", fontSize: "12px" },
-                                  onClick: function () { setDistro(d.name); }
+                                  onClick: function () { oobeDirtyRef.dirty = true; setDistro(d.name); }
                                 },
                                 d.name + " (WSL " + d.wslVersion + (d.isDefault ? " · 默认" : "") + ")"
                               );
@@ -1511,7 +1620,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
                         h("div", { style: { marginBottom: "4px", fontWeight: 600 } }, isEn ? "Toolchain Profile" : "工具链环境档位"),
                         h(
                           "select",
-                          { className: "dsh-wsl-native-in", value: profile, onChange: function (e) { setProfile(e.target.value); } },
+                          { className: "dsh-wsl-native-in", value: profile, onChange: function (e) { oobeDirtyRef.dirty = true; setProfile(e.target.value); } },
                           h("option", { value: "core" }, "core (~350MB: 沙箱核心 + Node 共用 + C/C++/Python)"),
                           h("option", { value: "standard" }, "standard (~1.2GB 推荐: + pnpm/uv/Go/Rust/golangci)"),
                           h("option", { value: "universal" }, "universal (~3.5GB 全语言: + clang/bazel/JDK/Ruby)")
@@ -1525,14 +1634,14 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
                           className: "dsh-wsl-native-in dsh-wsl-native-mono",
                           placeholder: "http://127.0.0.1:7890 (留空则直连)",
                           value: proxy,
-                          onChange: function (e) { setProxy(e.target.value); }
+                          onChange: function (e) { oobeDirtyRef.dirty = true; setProxy(e.target.value); }
                         })
                       )
                     ),
                     h(
                       "label",
                       { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", cursor: "pointer" } },
-                      h("input", { type: "checkbox", checked: mirrorCn, onChange: function (e) { setMirrorCn(e.target.checked); } }),
+                      h("input", { type: "checkbox", checked: mirrorCn, onChange: function (e) { oobeDirtyRef.dirty = true; setMirrorCn(e.target.checked); } }),
                       h("span", null, isEn ? "Use CN package mirrors (apt/npmmirror/tuna) during provisioning" : "初始化与沙箱运行时启用国内镜像源加速（npmmirror / tuna / ustc）")
                     ),
                     h(
@@ -1685,6 +1794,21 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
       var initialized = st ? st.initialized !== false : true;
       var onDismiss = props && typeof props.onDismiss === "function" ? props.onDismiss : null;
 
+      if (props && props.view === "summary") {
+        var summaryText = cfg
+          ? ((initialized ? (cfg.enabled ? (isEn ? "Active" : "已启用") : (isEn ? "Disabled" : "已停用")) : (isEn ? "Uninitialized" : "待初始化")) +
+            " · " + cfg.distro + " (" + (cfg.environmentProfile || "standard") + ")")
+          : (isEn ? "WSL 2 Sandbox" : "WSL 2 沙箱");
+        return h(
+          "span",
+          {
+            className: "dsh-wsl-native-mono",
+            style: { fontSize: "12px", color: cfg && cfg.enabled ? "#22c55e" : "#9498a3" }
+          },
+          summaryText
+        );
+      }
+
       return h(
         "div",
         { className: "dsh-wsl-native-card", style: { marginTop: "8px", marginBottom: "8px" } },
@@ -1719,12 +1843,6 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
           )
         )
       );
-    }
-
-    function WslPluginDetailSection(props) {
-      var subject = props && props.subject;
-      if (!subject || !subject.pkg || subject.pkg.name !== PLUGIN_ID) return null;
-      return h(WslPluginConfigCard, null);
     }
 
     // 右侧边栏会话停靠标签页（精简状态与审批）
@@ -1867,20 +1985,7 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
       });
     });
 
-    // 6. 注册插件管理页槽位（plugins.bundle.config / row.config / activation / detail.section）
-    ctx.effect(function () {
-      return ctx.slots.inject("plugins.bundle.activation", function () {
-        return ctx.slots.register(
-          {
-            name: "plugins.bundle.activation",
-            key: PLUGIN_ID,
-            locale: NS
-          },
-          WslPluginConfigCard
-        );
-      });
-    });
-
+    // 6. 注册插件管理页槽位（plugins.bundle.config / row.config）
     ctx.effect(function () {
       return ctx.slots.inject("plugins.bundle.config", function () {
         return ctx.slots.register(
@@ -1903,20 +2008,6 @@ window.__ModuleLoader__.load({ id: "dsh-wsl-sandbox", factory: (require) => {
             locale: NS
           },
           WslPluginConfigCard
-        );
-      });
-    });
-
-    ctx.effect(function () {
-      return ctx.slots.inject("plugins.detail.section", function () {
-        return ctx.slots.register(
-          {
-            name: "plugins.detail.section",
-            id: PLUGIN_ID + ".detail",
-            order: 10,
-            locale: NS
-          },
-          WslPluginDetailSection
         );
       });
     });

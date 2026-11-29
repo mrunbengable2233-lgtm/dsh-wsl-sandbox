@@ -424,10 +424,10 @@ async function handleRequest(req: RpcRequest): Promise<unknown> {
       );
 
     case 'fs.delete':
-      return fsService.delete(p as unknown as { binding: SessionBinding; path: string });
+      return fsService.delete(p as unknown as { binding: SessionBinding; path: string; maskEnvSecrets?: boolean });
 
     case 'fs.move':
-      return fsService.move(p as unknown as { binding: SessionBinding; from: string; to: string });
+      return fsService.move(p as unknown as { binding: SessionBinding; from: string; to: string; maskEnvSecrets?: boolean });
 
     case 'proc.exec': {
       const execParams = withManagedProxy({ ...(p as unknown as ProcExecParams), ownerRunnerId: runnerId });

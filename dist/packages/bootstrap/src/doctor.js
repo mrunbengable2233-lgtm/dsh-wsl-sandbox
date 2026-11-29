@@ -542,6 +542,37 @@ function checkPrivateConfigPermissions()                                  {
     : { ok: false, detail: issues.join('; ') };
 }
 
+function readSelfPrlimitSummary()                                                                            {
+  if (process.platform !== 'linux') return {};
+  try {
+    const raw = fs.readFileSync('/proc/self/limits', 'utf8');
+    let nproc                    ;
+    let nofile                    ;
+    let fsizeBytes                    ;
+    const parseLimitCol = (line        )                     => {
+      // Columns separated by 2+ spaces: Limit | Soft Limit | Hard Limit | Units
+      const cols = line.trim().split(/\s{2,}/);
+      const hard = cols[2]?.trim().toLowerCase();
+      if (!hard || hard === 'unlimited') return undefined;
+      const n = Number(hard);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+    };
+    for (const line of raw.split(/\r?\n/)) {
+      if (line.startsWith('Max processes')) nproc = parseLimitCol(line);
+      else if (line.startsWith('Max open files')) nofile = parseLimitCol(line);
+      else if (line.startsWith('Max file size')) fsizeBytes = parseLimitCol(line);
+    }
+    return {
+      nproc,
+      nofile,
+      fsizeBytes,
+      detail: `hardLimits(nproc=${nproc ?? 'unlimited'}, nofile=${nofile ?? 'unlimited'}, fsize=${fsizeBytes ?? 'unlimited'})`,
+    };
+  } catch {
+    return {};
+  }
+}
+
 export async function runDoctor(options    
                          
                        
@@ -564,8 +595,21 @@ export async function runDoctor(options
 
   const remediation           = [];
   const sandboxDetails           = [
+    `kernel: ${kernel} (WSL2 custom kernel probe: wsl2=${isWsl2}, release=${osRel.id ?? platform})`,
     `initSystem: ${initSystem} (dsh-wsl-sandbox runtime requires ZERO systemd dependency)`,
   ];
+  try {
+    if (fs.existsSync('/proc/sys/kernel/unprivileged_userns_clone')) {
+      const val = fs.readFileSync('/proc/sys/kernel/unprivileged_userns_clone', 'utf8').trim();
+      sandboxDetails.push(`kernel.unprivileged_userns_clone=${val}`);
+    }
+  } catch {
+    // ignore
+  }
+  const limitSummary = readSelfPrlimitSummary();
+  if (limitSummary.detail) {
+    sandboxDetails.push(`prlimit ${limitSummary.detail}`);
+  }
   if (isNixOs) {
     sandboxDetails.push('distroMode: NixOS / declarative immutable root (/run/current-system)');
   }
@@ -694,6 +738,31 @@ export async function runDoctor(options
         if (sec.ioUringBlocked === false || sec.afVsockBlocked === false) {
           remediation.push('Kernel seccomp-bpf filter did not return EPERM for io_uring_setup / AF_VSOCK; check kernel seccomp support.');
         }
+      }
+
+      const prlimitBin = findExecutable('prlimit');
+      if (prlimitBin) {
+        const testNofile = Math.max(64, Math.min(8192, limitSummary.nofile ?? 8192));
+        const prRes = spawnSync(
+          bwrapPath,
+          [
+            '--ro-bind', '/', '/',
+            '--dev', '/dev',
+            '--proc', '/proc',
+            '--unshare-user',
+            '--unshare-pid',
+            '--unshare-net',
+            '--new-session',
+            '--die-with-parent',
+            '--',
+            prlimitBin,
+            `--nofile=${testNofile}`,
+            '--',
+            shellBin, '-c', ':',
+          ],
+          { encoding: 'utf8', timeout: 5000 },
+        );
+        sandboxDetails.push(`prlimit live probe (--nofile=${testNofile}): ${prRes.status === 0 ? 'PASS' : `FAIL (${(prRes.stderr || '').trim()})`}`);
       }
     }
   }

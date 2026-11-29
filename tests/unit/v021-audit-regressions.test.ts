@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import {
+  ApprovalController,
   buildDefaultSandboxPath,
   buildWslNodeSpawnArgs,
   disposeSystemPwshParser,
@@ -31,7 +32,7 @@ import type {
 } from '../../packages/dsh-plugin/src/cordis-types.ts';
 import { apply as applyWslSandbox } from '../../packages/dsh-plugin/src/index.ts';
 import { buildWslRoutingPromptSection } from '../../packages/dsh-plugin/src/prompt-injector.ts';
-import { evaluateBootstrapCommandGate } from '../../packages/dsh-plugin/src/pwsh-hook.ts';
+import { evaluateBootstrapCommandGate, registerHostPwshGuardHook } from '../../packages/dsh-plugin/src/pwsh-hook.ts';
 import { createWslSandboxTools, WslSandboxSessionManager } from '../../packages/dsh-plugin/src/tools.ts';
 import { registerWslSandboxWebApi } from '../../packages/dsh-plugin/src/web-api.ts';
 import {
@@ -511,7 +512,7 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
           assert.equal(username, 'alice');
           return {
             runnerPath: '/var/home/alice/.local/share/dsh-wsl-sandbox/runner/dist/packages/wsl-runner/src/main.js',
-            version: '0.3.0',
+            version: '0.4.0',
           };
         },
         transportFactory: (cfg) => ({
@@ -663,8 +664,8 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
           seenProbeDistro = distro;
           return { distro, uid: 1000, username: 'bob', homeDir: '/home/bob' };
         },
-        checkStagedVersion: async () => '0.3.0',
-        stageRunner: async () => ({ runnerPath: '/home/bob/main.js', version: '0.3.0' }),
+        checkStagedVersion: async () => '0.4.0',
+        stageRunner: async () => ({ runnerPath: '/home/bob/main.js', version: '0.4.0' }),
         transportFactory: (cfg) => ({
           isRunning: () => true,
           getRunnerNodeInfo: () => ({}),
@@ -735,10 +736,10 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
         },
       }),
       probeDistroUser: async (d) => ({ distro: d, uid: 1000, username: 'alice', homeDir: '/home/alice' }),
-      checkStagedVersion: async () => '0.3.0',
+      checkStagedVersion: async () => '0.4.0',
       stageRunner: async () => ({
         runnerPath: '/home/alice/.local/share/dsh-wsl-sandbox/runner/dist/packages/wsl-runner/src/main.js',
-        version: '0.3.0',
+        version: '0.4.0',
       }),
       transportFactory: (cfg) => ({
         isRunning: () => true,
@@ -927,7 +928,7 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
     }
   });
 
-  it('validates all .ps1 scripts statically with UTF-8 BOM + CRLF and verifies provision-wsl.sh uses pure LF', async () => {
+  it('validates all .ps1 scripts statically with PowerShell 7 (#Requires -Version 7.0) UTF-8 no-BOM + CRLF, zero WinPS 5.1 remnants, and pure LF provision-wsl.sh', async () => {
     const ps1Files = [
       path.join(REPO_ROOT, 'packages', 'bootstrap', 'install-dsh-plugin.ps1'),
       path.join(REPO_ROOT, 'packages', 'bootstrap', 'uninstall-dsh-plugin.ps1'),
@@ -936,10 +937,10 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
 
     for (const filePath of ps1Files) {
       const buf = fs.readFileSync(filePath);
-      assert.equal(buf[0], 0xef, `${path.basename(filePath)} missing UTF-8 BOM byte 0`);
-      assert.equal(buf[1], 0xbb, `${path.basename(filePath)} missing UTF-8 BOM byte 1`);
-      assert.equal(buf[2], 0xbf, `${path.basename(filePath)} missing UTF-8 BOM byte 2`);
+      const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+      assert.equal(hasBom, false, `${path.basename(filePath)} must NOT carry a UTF-8 BOM`);
       const text = buf.toString('utf8');
+      assert.match(text, /^#Requires -Version 7\.0\r?\n/, `${path.basename(filePath)} must require PowerShell 7.0`);
       assert.equal(/(?<!\r)\n/.test(text), false, `${path.basename(filePath)} must use CRLF line endings`);
 
       if (IS_WINDOWS) {
@@ -947,6 +948,21 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
         assert.equal(parsed.ok, true, `${path.basename(filePath)} parse failed: ${JSON.stringify(parsed.errors)}`);
         assert.equal(parsed.errorCount, 0);
       }
+    }
+
+    const ps51FreeFiles = [
+      'packages/core/src/pwsh-system-parser.ts',
+      'packages/dsh-plugin/src/wsl-discovery.ts',
+      'packages/dsh-plugin/src/web-api.ts',
+      'packages/bootstrap/install-dsh-plugin.ps1',
+      'packages/bootstrap/uninstall-dsh-plugin.ps1',
+      'tests/windows-wsl-verify/verify-wsl2.ps1',
+      'scripts/stage-wsl-runner.mjs',
+    ];
+    for (const rel of ps51FreeFiles) {
+      const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      assert.equal(/\bpowershell\.exe\b/i.test(text), false, `${rel} must not invoke legacy powershell.exe`);
+      assert.equal(/Windows PowerShell/i.test(text), false, `${rel} must not reference legacy Windows PowerShell`);
     }
 
     const provBuf = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'bootstrap', 'provision-wsl.sh'));
@@ -1023,7 +1039,7 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
           },
         }),
         probeDistroUser: async (distro) => ({ distro, uid: 1000, username: 'alice', homeDir: '/home/alice' }),
-        checkStagedVersion: async () => '0.3.0',
+        checkStagedVersion: async () => '0.4.0',
         transportFactory: (cfg) => ({
           isRunning: () => true,
           getRunnerNodeInfo: () => ({ nodeVersion: 'v24.0.0', nodeExecPath: '/usr/bin/node' }),
@@ -1219,7 +1235,7 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
         // 写入 install-manifest.json + reload -> 自动识别已初始化
         fs.writeFileSync(
           path.join(tmpBlank, 'install-manifest.json'),
-          JSON.stringify({ version: '0.3.0', distro: 'Ubuntu-24.04' }),
+          JSON.stringify({ version: '0.4.0', distro: 'Ubuntu-24.04' }),
           'utf8',
         );
         const reloaded = store.reloadFromDisk();
@@ -1359,5 +1375,402 @@ describe('v0.2.1 Audit Regressions — 100% Hermetic Host & Plugin Guarantees', 
     const docEval = evaluateBootstrapCommandGate(doctorCmd, evaluatePwshCommand(doctorCmd), previewedState);
     assert.equal(docEval.verdict.decision, 'ask');
     assert.equal(docEval.bootstrapAction, 'probe');
+  });
+
+  it('verifies provision-wsl.sh APT CN mirror rewrite covers sources.list.d (*.sources incl 0000debian.sources), security.debian.org, backups & rollback, and v0.4.0 manifest', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as { version?: string };
+    assert.equal(pkg.version, '0.4.0');
+
+    const provSh = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'bootstrap', 'provision-wsl.sh'), 'utf8');
+    assert.match(provSh, /sources\.list\.d\/\*\.sources/);
+    assert.match(provSh, /security\\+\.debian\\+\.org\/debian-security/);
+    assert.match(provSh, /backups\/apt/);
+    assert.match(provSh, /changed_files=0/);
+    assert.match(provSh, /mirrors\.tuna\.tsinghua\.edu\.cn\/debian-security/);
+  });
+
+  it('hardens pwsh-hook bootstrap gate against $(), -Distro -DryRun spoofing, PS prefix flags, unsafe wsl -e/--export, and REVIEW_CANCELLED', async () => {
+    const activeState = {
+      active: true,
+      phase: '1-probe' as const,
+      previewedDryRun: false,
+      remainingMs: 600_000,
+      targetDistro: 'Debian',
+    };
+    const previewedState = {
+      ...activeState,
+      phase: '2-previewed' as const,
+      previewedDryRun: true,
+    };
+
+    const ps7PreviewCmd =
+      "pwsh -NoProfile -ExecutionPolicy Bypass -File '.\\packages\\bootstrap\\install-dsh-plugin.ps1' -NonInteractive -Distro 'Debian' -Profile standard -Mirror cn -Provision -DryRun";
+    const previewEval = evaluateBootstrapCommandGate(ps7PreviewCmd, evaluatePwshCommand(ps7PreviewCmd), activeState);
+    assert.equal(previewEval.verdict.decision, 'ask');
+    assert.equal(previewEval.bootstrapAction, 'preview');
+
+    // Double-quoted $(...) inside bootstrap arguments must be denied
+    const sqliSubexpr =
+      "pwsh -File ./packages/bootstrap/install-dsh-plugin.ps1 -Distro \"$(Remove-Item C:\\x)\" -DryRun";
+    assert.equal(
+      evaluateBootstrapCommandGate(sqliSubexpr, evaluatePwshCommand(sqliSubexpr), activeState).verdict.decision,
+      'deny',
+    );
+
+    // Value-taking -Distro -DryRun must NOT unlock preview
+    const spoofDryRun =
+      'pwsh -File ./packages/bootstrap/install-dsh-plugin.ps1 -Distro -DryRun -Provision';
+    const spoofEval = evaluateBootstrapCommandGate(spoofDryRun, evaluatePwshCommand(spoofDryRun), activeState);
+    assert.equal(spoofEval.verdict.decision, 'deny');
+    assert.notEqual(spoofEval.bootstrapAction, 'preview');
+
+    // PowerShell abbreviated destructive switch prefix must be denied
+    const prefixRestore = 'pwsh -File ./packages/bootstrap/install-dsh-plugin.ps1 -Restore -DryRun';
+    assert.equal(
+      evaluateBootstrapCommandGate(prefixRestore, evaluatePwshCommand(prefixRestore), activeState).verdict.decision,
+      'deny',
+    );
+
+    // Read-only text inspection of uninstall-dsh-plugin.ps1 must stay allowed
+    const readonlyInspect = 'Get-Content ./packages/bootstrap/uninstall-dsh-plugin.ps1 -TotalCount 20';
+    assert.equal(
+      evaluateBootstrapCommandGate(readonlyInspect, evaluatePwshCommand(readonlyInspect), activeState).verdict.decision,
+      'allow',
+    );
+
+    // Unsafe wsl -e / --export must NEVER downgrade to bootstrapAction='probe'
+    for (const unsafeWsl of [
+      'wsl.exe -d Debian -e whoami',
+      'wsl.exe --export Debian C:\\tmp\\d.tar',
+      'wsl.exe -d Debian',
+    ]) {
+      const ev = evaluateBootstrapCommandGate(unsafeWsl, evaluatePwshCommand(unsafeWsl), previewedState);
+      assert.notEqual(ev.bootstrapAction, 'probe', `Unexpected 'probe' classification for: ${unsafeWsl}`);
+    }
+    const statusProbe = evaluateBootstrapCommandGate(
+      'wsl.exe -d Debian --status',
+      evaluatePwshCommand('wsl.exe -d Debian --status'),
+      activeState,
+    );
+    assert.equal(statusProbe.verdict.decision, 'ask');
+    assert.equal(statusProbe.bootstrapAction, 'probe');
+
+    // registerHostPwshGuardHook maps REVIEW_CANCELLED -> cancel and reverts failed preview via tools/post-execute
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hook-v040-'));
+    try {
+      const store = new ConfigStore({
+        filePath: path.join(tmpDir, 'cfg.json'),
+        persistToDisk: true,
+        initial: { enablePwshGuard: true, enabled: false, transportMode: 'wsl', distro: 'Debian' },
+      });
+      const bridge = new ApprovalBridge({ configStore: store });
+      let preListener: ((payload: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined;
+      let postListener: ((payload: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined;
+      let failedReverts = 0;
+
+      const dispose = registerHostPwshGuardHook(
+        {
+          on(ev, fn) {
+            if (ev === 'tools/pre-execute') preListener = fn as never;
+            if (ev === 'tools/post-execute') postListener = fn as never;
+            return () => {};
+          },
+        },
+        {
+          getConfig: () => store.get(),
+          getBinding: () => undefined,
+          getBootstrapState: () => ({ ...activeState }),
+          onBootstrapPreviewFailed: () => {
+            failedReverts += 1;
+          },
+          approvalBridge: bridge,
+        },
+      );
+
+      assert.ok(preListener && postListener);
+      const ac = new AbortController();
+      ac.abort();
+      const cancelledDecision = await preListener!(
+        { name: 'pwsh', arguments: { command: ps7PreviewCmd }, callId: 'c-cancel', signal: ac.signal },
+        async () => ({ kind: 'allow' }),
+      );
+      assert.deepEqual(cancelledDecision, { kind: 'cancel' });
+
+      const previewReq = preListener!(
+        { name: 'pwsh', arguments: { command: ps7PreviewCmd }, callId: 'c-preview-fail' },
+        async () => ({ kind: 'allow' }),
+      );
+      for (let i = 0; i < 20 && bridge.listPending().length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const pending = bridge.listPending();
+      assert.equal(pending.length, 1);
+      bridge.decidePending(pending[0]!.requestId, 'allow-once');
+      await previewReq;
+
+      await postListener!(
+        { callId: 'c-preview-fail', result: { isError: true, exitCode: 1 } },
+        async () => undefined,
+      );
+      assert.equal(failedReverts, 1);
+      dispose?.();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('ConfigStore strips UTF-8 BOM, hot-reloads external config updates via mtime, and clears stale username on distro change', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cfg-v040-'));
+    try {
+      const cfgPath = path.join(tmpDir, 'config.json');
+      const bomJson = '\uFEFF' + JSON.stringify({
+        enabled: true,
+        initialized: true,
+        transportMode: 'wsl',
+        distro: 'Debian',
+        username: 'ss',
+        workspaceRoot: '/home/ss/workspace',
+      });
+      fs.writeFileSync(cfgPath, bomJson, 'utf8');
+
+      const store = new ConfigStore({ filePath: cfgPath, persistToDisk: true });
+      assert.equal(store.get().distro, 'Debian');
+      assert.equal(store.get().username, 'ss');
+
+      const afterDistro = store.updateBasic({ distro: 'Ubuntu-24.04' });
+      assert.equal(afterDistro.distro, 'Ubuntu-24.04');
+      assert.equal(afterDistro.username, undefined);
+
+      // Simulate external write after 250ms mtime check window
+      await new Promise((r) => setTimeout(r, 270));
+      const extDoc = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+      extDoc.distro = 'Arch';
+      extDoc.username = 'archuser';
+      fs.writeFileSync(cfgPath, '\uFEFF' + JSON.stringify(extDoc), 'utf8');
+      const futureTime = new Date(Date.now() + 2000);
+      fs.utimesSync(cfgPath, futureTime, futureTime);
+
+      assert.equal(store.get().distro, 'Arch');
+      assert.equal(store.get().username, 'archuser');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('ApprovalController & ApprovalBridge honor dynamic approvalTimeoutMs and isolate hostFallbackController', async () => {
+    let dynamicTtl = 40;
+    const ctrl = new ApprovalController({
+      ttlMs: 5000,
+      getTtlMs: () => dynamicTtl,
+      reviewer: async (env) => {
+        await new Promise((r) => setTimeout(r, 25));
+        return { requestId: env.requestId, actionHash: env.actionHash, decision: 'allow-once' };
+      },
+    });
+    const b = makeBinding();
+    ctrl.bind(b);
+    const ticket = await ctrl.authorize({
+      kind: 'dangerous-command',
+      summary: 'test dynamic ttl',
+      reasons: ['test'],
+      touchesPhysicalDevice: false,
+    });
+    // Fresh execution deadline starts on approval (so valid right after 25ms review)
+    ticket.assertCurrent();
+    dynamicTtl = 15;
+    await assert.rejects(
+      () =>
+        new Promise((_resolve, reject) => {
+          const ctrlSlow = new ApprovalController({
+            ttlMs: 5000,
+            getTtlMs: () => 20,
+            reviewer: async () => new Promise(() => {}),
+          });
+          ctrlSlow.bind(b);
+          ctrlSlow
+            .authorize({
+              kind: 'dangerous-command',
+              summary: 'slow review',
+              reasons: ['test'],
+              touchesPhysicalDevice: false,
+            })
+            .catch(reject);
+        }),
+      (e: unknown) => e instanceof SandboxError && e.code === 'REVIEW_TIMEOUT',
+    );
+
+    const store = new ConfigStore({ persistToDisk: false });
+    const bridge = new ApprovalBridge({ configStore: store });
+    const wslBinding = makeBinding({ sessionId: 'wsl-real-session' });
+    bridge.setBinding(wslBinding);
+
+    // Seed a WSL session rule first (use non-banned prefix ['pytest'])
+    const wslReq = bridge.requestApproval(wslBinding, {
+      kind: 'dangerous-command',
+      summary: 'seed rule',
+      command: 'pytest -q tests/unit',
+      canonicalArgv: ['pytest', '-q', 'tests/unit'],
+      reasons: ['test'],
+      touchesPhysicalDevice: false,
+      suggestedPrefix: ['pytest'],
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    const p1 = bridge.listPending()[0]!;
+    bridge.decidePending(p1.requestId, 'allow-session-rule');
+    await wslReq;
+    assert.equal(bridge.getSessionRules().length, 1);
+
+    // Host fallback approval must NOT overwrite real WSL binding or clear WSL session rules
+    const hostFallbackBinding = makeBinding({ sessionId: 'host-pwsh-fallback', runnerId: 'host-fallback' });
+    const hostReq = bridge.requestApproval(
+      hostFallbackBinding,
+      {
+        kind: 'host-pwsh-command',
+        summary: 'host fallback',
+        command: 'Get-Process',
+        reasons: ['test'],
+        touchesPhysicalDevice: false,
+      },
+      { requireIndependentFallback: true },
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    const p2 = bridge.listPending()[0]!;
+    bridge.decidePending(p2.requestId, 'allow-once');
+    await hostReq;
+
+    assert.equal(bridge.getBinding(), wslBinding);
+    assert.equal(bridge.getSessionRules().length, 1);
+  });
+
+  it('web-api guards /processes against cold-boot, validates /approvals/:id/decide, blocks /open-explorer traversal, and emits PS7 commands in /bootstrap-preview', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-web-v040-'));
+    const backupDir = path.join(tmpDir, 'backups');
+    fs.mkdirSync(backupDir, { recursive: true });
+    let probeCalls = 0;
+
+    const store = new ConfigStore({
+      filePath: path.join(tmpDir, 'config.json'),
+      persistToDisk: true,
+      initial: {
+        enabled: true,
+        transportMode: 'wsl',
+        distro: 'Debian',
+        upstreamProxy: 'http://127.0.0.1:7890',
+        backupDir,
+      },
+    });
+    const bridge = new ApprovalBridge({ configStore: store });
+    const mgr = new WslSandboxSessionManager({
+      configStore: store,
+      approvalBridge: bridge,
+      transportFactory: () => ({
+        isRunning: () => false,
+        getRunnerNodeInfo: () => ({}),
+        setRunnerLogLevel: async () => {},
+        invalidate: async () => 0,
+        dispose: async () => {},
+        call: async () => {
+          probeCalls += 1;
+          return {} as never;
+        },
+      }),
+    });
+
+    const routes = new Map<string, DshHttpHandler>();
+    registerWslSandboxWebApi(
+      {
+        http: {
+          route: (m, p, h) => {
+            routes.set(`${m} ${p}`, h);
+            return () => {};
+          },
+        },
+      },
+      { configStore: store, sessionManager: mgr, approvalBridge: bridge },
+    );
+
+    const invoke = async (method: string, routePath: string, body?: unknown, params: Record<string, string> = {}) => {
+      let stCode = 0;
+      let payload: Record<string, unknown> = {};
+      await routes.get(`${method} ${routePath}`)!(
+        { method, path: routePath, params, query: {}, body, headers: {} },
+        {
+          status(c) {
+            stCode = c;
+            return this;
+          },
+          header() {
+            return this;
+          },
+          json(p) {
+            payload = p as Record<string, unknown>;
+          },
+          html() {},
+          text() {},
+        },
+      );
+      return { status: stCode, payload };
+    };
+
+    try {
+      const procRes = await invoke('GET', '/wsl-sandbox/api/processes');
+      assert.equal(procRes.status, 200);
+      assert.equal(procRes.payload.runnerActive, false);
+      assert.equal(probeCalls, 0);
+
+      const badDecision = await invoke(
+        'POST',
+        '/wsl-sandbox/api/approvals/:id/decide',
+        { decision: 'bogus-grant' },
+        { id: 'nonexistent' },
+      );
+      assert.equal(badDecision.status, 400);
+
+      const traversalRes = await invoke('POST', '/wsl-sandbox/api/wsl-config/open-explorer', {
+        backupDir,
+        targetPath: path.join(tmpDir, 'backups-evil', 'secret.txt'),
+      });
+      assert.equal(traversalRes.status, 403);
+      assert.equal((traversalRes.payload.error as { code?: string })?.code, 'POLICY_BLOCK');
+
+      const previewRes = await invoke('GET', '/wsl-sandbox/api/bootstrap-preview');
+      assert.equal(previewRes.status, 200);
+      assert.match(String(previewRes.payload.dryRunCommand), /^pwsh -NoProfile -ExecutionPolicy Bypass -File '/);
+      assert.match(String(previewRes.payload.dryRunCommand), /-Proxy 'http:\/\/127\.0\.0\.1:7890'/);
+
+      // Pro audit fixes: invalid guidance/sessionPrefix rejected with 400, same-distro username clear,
+      // uninstall wsl: AGENTS.md & sources.list.d restore, and prebuilt tar fallback launch-node.sh parity
+      const badGuidance = await invoke(
+        'POST',
+        '/wsl-sandbox/api/approvals/:id/decide',
+        { decision: 'deny-with-guidance', guidance: { bad: true } },
+        { id: 'nonexistent' },
+      );
+      assert.equal(badGuidance.status, 400);
+
+      const badPrefix = await invoke(
+        'POST',
+        '/wsl-sandbox/api/approvals/:id/decide',
+        { decision: 'allow-session-rule', sessionPrefix: 'npm' },
+        { id: 'nonexistent' },
+      );
+      assert.equal(badPrefix.status, 400);
+
+      store.updateBasic({ username: 'alice' });
+      assert.equal(store.get().username, 'alice');
+      store.updateBasic({ username: '' });
+      assert.equal(store.get().username, undefined);
+
+      const uninstallPs1 = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'bootstrap', 'uninstall-dsh-plugin.ps1'), 'utf8');
+      assert.match(uninstallPs1, /\^wsl:\(\[\^:\]\+\):\(\\\/.\*\)\$/);
+      assert.match(uninstallPs1, /\$BK_DIR\/apt\/sources\.list\.d/);
+
+      const installPs1 = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'bootstrap', 'install-dsh-plugin.ps1'), 'utf8');
+      assert.match(installPs1, /is_valid_node\(\)/);
+      assert.match(installPs1, /\[ "\$maj" -ge 20 \]/);
+    } finally {
+      await mgr.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -25,16 +25,16 @@
 
 ### 路径 A：前置终端手动预览 + 安装（两步完成）
 
-在仓库根目录的 Windows PowerShell 7 中执行：
+在仓库根目录的 PowerShell 7 (`pwsh`) 中执行（脚本已通过 `#Requires -Version 7.0` 与无 BOM UTF-8 标准化）：
 
 ```powershell
 # 0. 先做零写入预览（校验 SHA-256 哈希、目标发行版与待修改路径）：
-.\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -DryRun
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -DryRun
 
 # 1. 自动探测已注册的 WSL 2 实例（含 WSL Manager 迁移磁盘实例），先检测并补齐 bwrap/prlimit/socat/node，
 #    自动只读备份原有 .wslconfig 与 /etc/wsl.conf，将 Runner 部署到 WSL 原生 ext4（零 /mnt 锁占用），
 #    验证就绪后再写入 config.json 并执行 dsh-wsl-doctor 闭环体检：
-.\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -UpsertAgentsMd
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -UpsertAgentsMd
 ```
 
 > **支持哪些非交互 / 自定义参数？**
@@ -51,13 +51,13 @@
 然后在 DeepSeek Harness (DSH) 中注册插件：
 ```powershell
 # 注册到 DSH（按你使用的模式选择 web 或 desktop，也可直接在 DSH Desktop 插件设置中导入 .tgz 或源码目录）：
-dsh plugin --profile web add .\dsh-wsl-sandbox-0.3.0.tgz
-dsh plugin --profile desktop add .\dsh-wsl-sandbox-0.3.0.tgz
+dsh plugin --profile web add .\dsh-wsl-sandbox-0.4.0.tgz
+dsh plugin --profile desktop add .\dsh-wsl-sandbox-0.4.0.tgz
 ```
 
 ### 路径 B：先安装插件 -> 在 DSH 设置页预览脚本并开启受控 AI 引导通道
 
-1. 先按上文把 `dsh-wsl-sandbox-0.3.0.tgz` 导入并启用进 DSH（未配齐 WSL 2 环境前，安装脚本处于 `L0` 常态锁死状态，AI 无法擅自乱装）；
+1. 先按上文把 `dsh-wsl-sandbox-0.4.0.tgz` 导入并启用进 DSH（未配齐 WSL 2 环境前，安装脚本处于 `L0` 常态锁死状态，AI 无法擅自乱装）；
 2. 打开 DSH **「设置 -> WSL 2 沙箱」**（或访问同源控制台 `/wsl-sandbox/ui`），找到 **「受控 AI 初始化引导与安装脚本预览」** 卡片：
    - 点击 **「预览安装脚本与 SHA-256」**：零子进程只读审阅 `install-dsh-plugin.ps1`、`stage-wsl-runner.mjs`、`provision-wsl.sh` 源码与校验和；
    - 点击 **「开启受控引导通道并复制会话指令」**（限时 20 分钟，可选锁定具体目标发行版名称）并发送给 AI；
@@ -147,16 +147,16 @@ node ~/.local/share/dsh-wsl-sandbox/runner/dist/packages/bootstrap/src/doctor.js
 
 > **设计透明性说明**：`bwrap` 的 `--tmpfs` 内存盘仅用于遮蔽 `/tmp`、`/run`、`/mnt` 及 `$HOME` 敏感凭证目录；插件的安装配置、备份、工作区缓存与工具链属于明确的持久化落盘，全部记录在 `install-manifest.json` 与 `provision-manifest.json` 中，**绝不留隐蔽垃圾，也无需翻查安装日志**。
 
-#### 一键可逆卸载命令（Windows PowerShell 7）
+#### 一键可逆卸载命令（PowerShell 7）
 ```powershell
 # 1. 先预览将要还原和删除的全部 13 项路径（零修改安全演练）：
-.\packages\bootstrap\uninstall-dsh-plugin.ps1 -DryRun
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\uninstall-dsh-plugin.ps1 -DryRun
 
 # 2. 标准卸载（从 DSH 移除插件、还原 /etc/wsl.conf 与 APT 源、剥离 AGENTS.md 块与 Shell 钩子、解锁 +R/0400 并删净宿主与 WSL 插件目录/缓存）：
-.\packages\bootstrap\uninstall-dsh-plugin.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\uninstall-dsh-plugin.ps1
 
 # 3. 深度卸载（在标准卸载基础上，额外按 provision-manifest.json 增量清单卸载安装期新装的 apt/dnf 包、Node 24/Go/Rust/uv/mise/bun 等工具链，绝不误删你原本就有的环境）：
-.\packages\bootstrap\uninstall-dsh-plugin.ps1 -PurgeToolchains
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\uninstall-dsh-plugin.ps1 -PurgeToolchains
 ```
 
 #### 全量 13 项落盘位置与回收机制对账表
@@ -179,22 +179,22 @@ node ~/.local/share/dsh-wsl-sandbox/runner/dist/packages/bootstrap/src/doctor.js
 
 ---
 
-## 三、通过 GitHub Desktop 或命令行提交独立版本 PR（`0.3.0` -> `main`）
+## 三、通过 GitHub Desktop 或命令行提交独立版本 PR（`0.4.0` -> `main`）
 
 ### 方式 1：GitHub Desktop 零命令创建 PR（推荐）
 1. 解压 `dsh-wsl-sandbox-github-desktop.zip` 到本地目录。
 2. 打开 **GitHub Desktop** -> `File` -> `Add local repository...` -> 选择解压出来的 `dsh-wsl-sandbox` 文件夹。
-3. 顶部当前分支已自动切好在独立分支 **`0.3.0`**（基于线上 `origin/main` 分叉，无任何冲突）：
-   - 点击顶部 **`Publish branch`** 推送 `0.3.0` 分支；
-   - 紧接着点击 **`Preview Pull Request` / `Create Pull Request`**，即可在 GitHub 网页一键发起 `0.3.0 -> main` 的独立版本 PR。
+3. 顶部当前分支已自动切好在独立分支 **`0.4.0`**（基于线上 `origin/main` 分叉，无任何冲突）：
+   - 点击顶部 **`Publish branch`** 推送 `0.4.0` 分支；
+   - 紧接着点击 **`Preview Pull Request` / `Create Pull Request`**，即可在 GitHub 网页一键发起 `0.4.0 -> main` 的独立版本 PR。
 
-### 方式 2：使用 `dsh-wsl-sandbox-v0.3.0.bundle` 命令行推送分支提 PR
+### 方式 2：使用 `dsh-wsl-sandbox-v0.4.0.bundle` 命令行推送分支提 PR
 ```zsh
-git clone dsh-wsl-sandbox-v0.3.0.bundle dsh-wsl-sandbox-pr
+git clone dsh-wsl-sandbox-v0.4.0.bundle dsh-wsl-sandbox-pr
 cd dsh-wsl-sandbox-pr
-git checkout 0.3.0
+git checkout 0.4.0
 git remote set-url origin https://github.com/mrunbengable2233-lgtm/dsh-wsl-sandbox.git
-git push -u origin 0.3.0
+git push -u origin 0.4.0
 # 推送后打开提示的 GitHub Pull Request 链接点击 Create pull request 即可
 ```
 

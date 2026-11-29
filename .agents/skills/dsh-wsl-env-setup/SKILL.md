@@ -51,7 +51,7 @@ description: "受控四步式、零 Docker、零内核编译的 DSH WSL 2 沙箱
 在**任何真实安装、staging 或 `wsl --install` 之前**，必须独立提交一次 `-DryRun` 预览请求，让人类先审阅真实将执行的脚本计划：
 
 ```powershell
-.\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -DryRun
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -DryRun
 ```
 
 > 只有在 `-DryRun` 通过单次人工审批执行后，宿主 `pwsh-hook` 才会解锁步骤 3。随后必须在对话中输出如下**固定格式《安装脚本与变更预览卡片》**，并等待用户明确回复同意：
@@ -64,7 +64,7 @@ description: "受控四步式、零 Docker、零内核编译的 DSH WSL 2 沙箱
 - **原始配置只读备份**：`%USERPROFILE%\.wslconfig` 与 `/etc/wsl.conf` -> `<backupDir>`（`0400`/只读，绝不自动篡改原配置）
 - **原生 ext4 部署路径**：`$HOME/.local/share/dsh-wsl-sandbox/runner/`（零 `/mnt` 锁）
 - **脚本 SHA-256 校验与 `-DryRun` 摘要**：<摘录 Dry-Run 输出的脚本 SHA-256 与待运行步骤>
-- **下一步将申请单次审批的命令**：`.\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <Distro> -Profile <...> -Mirror <...> -Provision`
+- **下一步将申请单次审批的命令**：`pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <Distro> -Profile <...> -Mirror <...> -Provision`
 请确认上述参数与预览结果无误后回复“确认安装”。
 ```
 
@@ -73,17 +73,17 @@ description: "受控四步式、零 Docker、零内核编译的 DSH WSL 2 沙箱
 得到用户明确确认后，申请一次受控真实安装（每次均强制人工单次 `allow-once` 审批，绝不记忆前缀）：
 
 ```powershell
-.\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision
 ```
 
 如当前宿主机处于**无网/离线环境**，可追加 `-Offline`（跳过远程软件源刷新与在线工具下载；若发行版内已具备 `bwrap`、`socat`、`node` 即可直接离线完成原生 `ext4` 部署、`config.json` 落盘与 `dsh-wsl-doctor` 自检）：
 ```powershell
-.\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -Offline
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -Offline
 ```
 
 如仅需在 WSL 内分步重跑单一工具链步骤，可使用单条命令配 `--step`（支持 `base|cli|node|python|go|rust|go-rust|extra`）：
 ```powershell
-.\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -Step <step>
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <distro> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -Step <step>
 ```
 
 ### 步骤 4/4：强门禁闭环验收与自动关闸

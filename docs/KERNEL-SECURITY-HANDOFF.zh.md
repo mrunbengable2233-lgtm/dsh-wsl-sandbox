@@ -2,7 +2,7 @@
 
 > **主页导航**：[**简体中文主页 (README.md)**](../README.md) | [**English Overview (README.en.md)**](../README.en.md)  
 > **读者对象**：Linux 内核驱动 / 系统安全工程师、沙箱协同测试与代码审计人员  
-> **目标宿主**：DeepSeek Harness (`@deepseek-ai/dsh@0.2.2-rc.5`, Cordis v4 DI 插件架构，`dsh-wsl-sandbox v0.3.0`)  
+> **目标宿主**：DeepSeek Harness (`@deepseek-ai/dsh@0.2.2-rc.5`, Cordis v4 DI 插件架构，`dsh-wsl-sandbox v0.4.0`)  
 > **运行底座**：Windows 10/11 + WSL 2 (Hyper-V 轻量级 Utility VM Linux 内核) + `bubblewrap` (`bwrap`) + 原生 `seccomp-bpf` (`cBPF`) + `prlimit` + Unix Domain Socket (`AF_UNIX`) 白名单代理
 
 ---

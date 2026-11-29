@@ -1,11 +1,12 @@
 import {                                      spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import readline from 'node:readline';
 
 /**
- * Zero-execution official Windows PowerShell compiler AST bridge wrapping
+ * Zero-execution official PowerShell 7 (`pwsh.exe`) compiler AST bridge wrapping
  * `[System.Management.Automation.Language.Parser]::ParseInput` and `::ParseFile`
- * inside a reusable `-NoProfile -NonInteractive` PowerShell worker process.
+ * inside a reusable `-NoProfile -NonInteractive` PowerShell 7 worker process.
  *
  * Security guarantee: ONLY calls static `[Parser]::ParseInput` / `[Parser]::ParseFile`
  * (never `Invoke-Expression`, scriptblock `.Invoke()`, or command execution).
@@ -56,7 +57,7 @@ import readline from 'node:readline';
  
 
                                        
-                                        
+                         
                                                       
                                                                      
                                                               
@@ -68,225 +69,227 @@ import readline from 'node:readline';
 
                                             
                        
-                                         
+                          
                               
                                                    
                           
  
 
 const WORKER_SCRIPT = [
-  '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
-  '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+  '$utf8 = [System.Text.UTF8Encoding]::new($false)',
+  '[Console]::InputEncoding = $utf8',
+  '[Console]::OutputEncoding = $utf8',
   '$chainType = "System.Management.Automation.Language.PipelineChainAst" -as [type]',
+  '[Console]::Out.WriteLine(\'{"ready":true}\')',
   'while ($null -ne ($line = [Console]::In.ReadLine())) {',
-  '  if ([string]::IsNullOrWhiteSpace($line)) { continue }',
-  '  $id = ""',
-  '  try {',
-  '    $req = $line | ConvertFrom-Json',
-  '    $id = [string]$req.id',
-  '    $shellName = if ($PSVersionTable.PSVersion.Major -ge 6) { "pwsh" } else { "powershell" }',
-  '    $tokens = $null',
-  '    $errors = $null',
-  '    if ($null -ne $req.PSObject.Properties["filePath"] -and -not [string]::IsNullOrWhiteSpace([string]$req.filePath)) {',
-  '      $fp = [string]$req.filePath',
-  '      if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) {',
-  '        $missObj = [PSCustomObject]@{',
-  '          id = $id',
-  '          ok = $false',
-  '          kind = "file"',
-  '          shell = $shellName',
-  '          errorCount = 1',
-  '          errors = @([PSCustomObject]@{ message = "File not found: $fp"; errorId = "FileNotFound"; offset = 0 })',
-  '          error = "File not found: $fp"',
-  '        }',
-  '        [Console]::Out.WriteLine(($missObj | ConvertTo-Json -Depth 5 -Compress))',
-  '        continue',
-  '      }',
-  '      $null = [System.Management.Automation.Language.Parser]::ParseFile($fp, [ref]$tokens, [ref]$errors)',
-  '      $fErrList = @()',
-  '      foreach ($e in $errors) {',
-  '        $fErrList += [PSCustomObject]@{',
-  '          message = $e.Message',
-  '          errorId = $e.ErrorId',
-  '          offset = $e.Extent.StartOffset',
-  '        }',
-  '      }',
-  '      $fileOut = [PSCustomObject]@{',
-  '        id = $id',
-  '        ok = ($fErrList.Count -eq 0)',
-  '        kind = "file"',
-  '        shell = $shellName',
-  '        errorCount = $fErrList.Count',
-  '        errors = @($fErrList)',
-  '      }',
-  '      [Console]::Out.WriteLine(($fileOut | ConvertTo-Json -Depth 5 -Compress))',
-  '      continue',
-  '    }',
-  '    $code = [string]$req.code',
-  '    $ast = [System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tokens, [ref]$errors)',
-  '    $hasStop = $false',
-  '    foreach ($tk in $tokens) {',
-  '      if ($tk.Text -eq "--%" -and ($tk.Kind -eq "Generic" -or ([int]$tk.TokenFlags -band 32768) -ne 0)) {',
-  '        $hasStop = $true',
-  '        break',
-  '      }',
-  '    }',
-  '    $cmds = @()',
-  '    $hasDyn = $false',
-  '    $cmdAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)',
-  '    foreach ($c in $cmdAsts) {',
-  '      $elems = @()',
-  '      $dynHead = $false',
-  '      $idx = 0',
-  '      foreach ($el in $c.CommandElements) {',
-  '        $tname = $el.GetType().Name',
-  '        $val = $null',
-  '        $pname = $null',
-  '        $argText = $null',
-  '        $argVal = $null',
-  '        $nestedExprs = @()',
-  '        $isSimpleConst = $false',
-  '        if ($el -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
-  '          $val = $el.Value',
-  '          $isSimpleConst = $true',
-  '        } elseif ($el -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {',
-  '          if ($el.NestedExpressions.Count -eq 0) {',
-  '            $val = $el.Value',
-  '            $isSimpleConst = $true',
-  '          } else {',
-  '            foreach ($ne in $el.NestedExpressions) {',
-  '              $nestedExprs += $ne.Extent.Text',
-  '            }',
-  '          }',
-  '        } elseif ($el -is [System.Management.Automation.Language.CommandParameterAst]) {',
-  '          $pname = $el.ParameterName',
-  '          if ($null -ne $el.Argument) {',
-  '            $argText = $el.Argument.Extent.Text',
-  '            if ($el.Argument -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
-  '              $argVal = $el.Argument.Value',
-  '            } elseif ($el.Argument -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $el.Argument.NestedExpressions.Count -eq 0) {',
-  '              $argVal = $el.Argument.Value',
-  '            }',
-  '          }',
-  '        }',
-  '        if ($idx -eq 0 -and -not $isSimpleConst) {',
-  '          $dynHead = $true',
-  '          $hasDyn = $true',
-  '        }',
-  '        $elems += [PSCustomObject]@{',
-  '          kind = $tname',
-  '          text = $el.Extent.Text',
-  '          value = $val',
-  '          parameterName = $pname',
-  '          argumentText = $argText',
-  '          argumentValue = $argVal',
-  '          nestedExpressions = @($nestedExprs)',
-  '        }',
-  '        $idx++',
-  '      }',
-  '      $cRedirs = @()',
-  '      foreach ($cr in $c.Redirections) {',
-  '        if ($cr -is [System.Management.Automation.Language.FileRedirectionAst]) {',
-  '          $ctVal = $null',
-  '          if ($cr.Location -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
-  '            $ctVal = $cr.Location.Value',
-  '          } elseif ($cr.Location -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $cr.Location.NestedExpressions.Count -eq 0) {',
-  '            $ctVal = $cr.Location.Value',
-  '          }',
-  '          $cRedirs += [PSCustomObject]@{',
-  '            stream = [string]$cr.FromStream',
-  '            append = [bool]$cr.Append',
-  '            targetText = $cr.Location.Extent.Text',
-  '            targetValue = $ctVal',
-  '          }',
-  '        }',
-  '      }',
-  '      $cmds += [PSCustomObject]@{',
-  '        text = $c.Extent.Text',
-  '        invocationOperator = [string]$c.InvocationOperator',
-  '        elements = @($elems)',
-  '        dynamicInvocation = $dynHead',
-  '        redirections = @($cRedirs)',
-  '      }',
-  '    }',
-  '    $redirs = @()',
-  '    $redirAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst] }, $true)',
-  '    foreach ($r in $redirAsts) {',
-  '      $tVal = $null',
-  '      if ($r.Location -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
-  '        $tVal = $r.Location.Value',
-  '      } elseif ($r.Location -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $r.Location.NestedExpressions.Count -eq 0) {',
-  '        $tVal = $r.Location.Value',
-  '      }',
-  '      $redirs += [PSCustomObject]@{',
-  '        stream = [string]$r.FromStream',
-  '        append = [bool]$r.Append',
-  '        targetText = $r.Location.Extent.Text',
-  '        targetValue = $tVal',
-  '      }',
-  '    }',
-  '    $memberInvocs = @()',
-  '    $invokeAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)',
-  '    foreach ($inv in $invokeAsts) {',
-  '      $mArgs = @()',
-  '      foreach ($ma in $inv.Arguments) {',
-  '        $mVal = $null',
-  '        if ($ma -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
-  '          $mVal = $ma.Value',
-  '        } elseif ($ma -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $ma.NestedExpressions.Count -eq 0) {',
-  '          $mVal = $ma.Value',
-  '        }',
-  '        $mArgs += [PSCustomObject]@{',
-  '          kind = $ma.GetType().Name',
-  '          text = $ma.Extent.Text',
-  '          value = $mVal',
-  '        }',
-  '      }',
-  '      $mName = if ($inv.Member -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $inv.Member.Value } else { $inv.Member.Extent.Text }',
-  '      $memberInvocs += [PSCustomObject]@{',
-  '        text = $inv.Extent.Text',
-  '        expression = $inv.Expression.Extent.Text',
-  '        member = $mName',
-  '        arguments = @($mArgs)',
-  '      }',
-  '    }',
-  '    $chains = @()',
-  '    if ($null -ne $chainType) {',
-  '      $chainAsts = $ast.FindAll({ param($n) $chainType.IsInstanceOfType($n) }, $true)',
-  '      foreach ($ch in $chainAsts) {',
-  '        $chains += [string]$ch.Operator',
-  '      }',
-  '    }',
-  '    $errList = @()',
-  '    foreach ($e in $errors) {',
-  '      $errList += [PSCustomObject]@{',
-  '        message = $e.Message',
-  '        errorId = $e.ErrorId',
-  '        offset = $e.Extent.StartOffset',
-  '      }',
-  '    }',
-  '    $outObj = [PSCustomObject]@{',
-  '      id = $id',
-  '      ok = $true',
-  '      kind = "input"',
-  '      shell = $shellName',
-  '      commands = @($cmds)',
-  '      memberInvocations = @($memberInvocs)',
-  '      redirections = @($redirs)',
-  '      chainOperators = @($chains)',
-  '      hasStopParsing = $hasStop',
-  '      hasDynamicInvocation = $hasDyn',
-  '      errors = @($errList)',
-  '    }',
-  '    [Console]::Out.WriteLine(($outObj | ConvertTo-Json -Depth 7 -Compress))',
-  '  } catch {',
-  '    $errObj = [PSCustomObject]@{',
-  '      id = $id',
-  '      ok = $false',
-  '      error = $_.Exception.Message',
-  '    }',
-  '    [Console]::Out.WriteLine(($errObj | ConvertTo-Json -Depth 4 -Compress))',
-  '  }',
+  'if ([string]::IsNullOrWhiteSpace($line)) { continue }',
+  '$id = ""',
+  'try {',
+  '$req = $line | ConvertFrom-Json',
+  '$id = [string]$req.id',
+  '$shellName = "pwsh"',
+  '$tokens = $null',
+  '$errors = $null',
+  'if ($null -ne $req.PSObject.Properties["filePath"] -and -not [string]::IsNullOrWhiteSpace([string]$req.filePath)) {',
+  '$fp = [string]$req.filePath',
+  'if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) {',
+  '$missObj = [PSCustomObject]@{',
+  'id = $id',
+  'ok = $false',
+  'kind = "file"',
+  'shell = $shellName',
+  'errorCount = 1',
+  'errors = @([PSCustomObject]@{ message = "File not found: $fp"; errorId = "FileNotFound"; offset = 0 })',
+  'error = "File not found: $fp"',
+  '}',
+  '[Console]::Out.WriteLine(($missObj | ConvertTo-Json -Depth 5 -Compress))',
+  'continue',
+  '}',
+  '$null = [System.Management.Automation.Language.Parser]::ParseFile($fp, [ref]$tokens, [ref]$errors)',
+  '$fErrList = @()',
+  'foreach ($e in $errors) {',
+  '$fErrList += [PSCustomObject]@{',
+  'message = $e.Message',
+  'errorId = $e.ErrorId',
+  'offset = $e.Extent.StartOffset',
+  '}',
+  '}',
+  '$fileOut = [PSCustomObject]@{',
+  'id = $id',
+  'ok = ($fErrList.Count -eq 0)',
+  'kind = "file"',
+  'shell = $shellName',
+  'errorCount = $fErrList.Count',
+  'errors = @($fErrList)',
+  '}',
+  '[Console]::Out.WriteLine(($fileOut | ConvertTo-Json -Depth 5 -Compress))',
+  'continue',
+  '}',
+  '$code = [string]$req.code',
+  '$ast = [System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tokens, [ref]$errors)',
+  '$hasStop = $false',
+  'foreach ($tk in $tokens) {',
+  'if ($tk.Text -eq "--%" -and ($tk.Kind -eq "Generic" -or ([int]$tk.TokenFlags -band 32768) -ne 0)) {',
+  '$hasStop = $true',
+  'break',
+  '}',
+  '}',
+  '$cmds = @()',
+  '$hasDyn = $false',
+  '$cmdAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)',
+  'foreach ($c in $cmdAsts) {',
+  '$elems = @()',
+  '$dynHead = $false',
+  '$idx = 0',
+  'foreach ($el in $c.CommandElements) {',
+  '$tname = $el.GetType().Name',
+  '$val = $null',
+  '$pname = $null',
+  '$argText = $null',
+  '$argVal = $null',
+  '$nestedExprs = @()',
+  '$isSimpleConst = $false',
+  'if ($el -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
+  '$val = $el.Value',
+  '$isSimpleConst = $true',
+  '} elseif ($el -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {',
+  'if ($el.NestedExpressions.Count -eq 0) {',
+  '$val = $el.Value',
+  '$isSimpleConst = $true',
+  '} else {',
+  'foreach ($ne in $el.NestedExpressions) {',
+  '$nestedExprs += $ne.Extent.Text',
+  '}',
+  '}',
+  '} elseif ($el -is [System.Management.Automation.Language.CommandParameterAst]) {',
+  '$pname = $el.ParameterName',
+  'if ($null -ne $el.Argument) {',
+  '$argText = $el.Argument.Extent.Text',
+  'if ($el.Argument -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
+  '$argVal = $el.Argument.Value',
+  '} elseif ($el.Argument -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $el.Argument.NestedExpressions.Count -eq 0) {',
+  '$argVal = $el.Argument.Value',
+  '}',
+  '}',
+  '}',
+  'if ($idx -eq 0 -and -not $isSimpleConst) {',
+  '$dynHead = $true',
+  '$hasDyn = $true',
+  '}',
+  '$elems += [PSCustomObject]@{',
+  'kind = $tname',
+  'text = $el.Extent.Text',
+  'value = $val',
+  'parameterName = $pname',
+  'argumentText = $argText',
+  'argumentValue = $argVal',
+  'nestedExpressions = @($nestedExprs)',
+  '}',
+  '$idx++',
+  '}',
+  '$cRedirs = @()',
+  'foreach ($cr in $c.Redirections) {',
+  'if ($cr -is [System.Management.Automation.Language.FileRedirectionAst]) {',
+  '$ctVal = $null',
+  'if ($cr.Location -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
+  '$ctVal = $cr.Location.Value',
+  '} elseif ($cr.Location -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $cr.Location.NestedExpressions.Count -eq 0) {',
+  '$ctVal = $cr.Location.Value',
+  '}',
+  '$cRedirs += [PSCustomObject]@{',
+  'stream = [string]$cr.FromStream',
+  'append = [bool]$cr.Append',
+  'targetText = $cr.Location.Extent.Text',
+  'targetValue = $ctVal',
+  '}',
+  '}',
+  '}',
+  '$cmds += [PSCustomObject]@{',
+  'text = $c.Extent.Text',
+  'invocationOperator = [string]$c.InvocationOperator',
+  'elements = @($elems)',
+  'dynamicInvocation = $dynHead',
+  'redirections = @($cRedirs)',
+  '}',
+  '}',
+  '$redirs = @()',
+  '$redirAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FileRedirectionAst] }, $true)',
+  'foreach ($r in $redirAsts) {',
+  '$tVal = $null',
+  'if ($r.Location -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
+  '$tVal = $r.Location.Value',
+  '} elseif ($r.Location -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $r.Location.NestedExpressions.Count -eq 0) {',
+  '$tVal = $r.Location.Value',
+  '}',
+  '$redirs += [PSCustomObject]@{',
+  'stream = [string]$r.FromStream',
+  'append = [bool]$r.Append',
+  'targetText = $r.Location.Extent.Text',
+  'targetValue = $tVal',
+  '}',
+  '}',
+  '$memberInvocs = @()',
+  '$invokeAsts = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)',
+  'foreach ($inv in $invokeAsts) {',
+  '$mArgs = @()',
+  'foreach ($ma in $inv.Arguments) {',
+  '$mVal = $null',
+  'if ($ma -is [System.Management.Automation.Language.StringConstantExpressionAst]) {',
+  '$mVal = $ma.Value',
+  '} elseif ($ma -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $ma.NestedExpressions.Count -eq 0) {',
+  '$mVal = $ma.Value',
+  '}',
+  '$mArgs += [PSCustomObject]@{',
+  'kind = $ma.GetType().Name',
+  'text = $ma.Extent.Text',
+  'value = $mVal',
+  '}',
+  '}',
+  '$mName = if ($inv.Member -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $inv.Member.Value } else { $inv.Member.Extent.Text }',
+  '$memberInvocs += [PSCustomObject]@{',
+  'text = $inv.Extent.Text',
+  'expression = $inv.Expression.Extent.Text',
+  'member = $mName',
+  'arguments = @($mArgs)',
+  '}',
+  '}',
+  '$chains = @()',
+  'if ($null -ne $chainType) {',
+  '$chainAsts = $ast.FindAll({ param($n) $chainType.IsInstanceOfType($n) }, $true)',
+  'foreach ($ch in $chainAsts) {',
+  '$chains += [string]$ch.Operator',
+  '}',
+  '}',
+  '$errList = @()',
+  'foreach ($e in $errors) {',
+  '$errList += [PSCustomObject]@{',
+  'message = $e.Message',
+  'errorId = $e.ErrorId',
+  'offset = $e.Extent.StartOffset',
+  '}',
+  '}',
+  '$outObj = [PSCustomObject]@{',
+  'id = $id',
+  'ok = $true',
+  'kind = "input"',
+  'shell = $shellName',
+  'commands = @($cmds)',
+  'memberInvocations = @($memberInvocs)',
+  'redirections = @($redirs)',
+  'chainOperators = @($chains)',
+  'hasStopParsing = $hasStop',
+  'hasDynamicInvocation = $hasDyn',
+  'errors = @($errList)',
+  '}',
+  '[Console]::Out.WriteLine(($outObj | ConvertTo-Json -Depth 7 -Compress))',
+  '} catch {',
+  '$errObj = [PSCustomObject]@{',
+  'id = $id',
+  'ok = $false',
+  'error = $_.Exception.Message',
+  '}',
+  '[Console]::Out.WriteLine(($errObj | ConvertTo-Json -Depth 4 -Compress))',
+  '}',
   '}',
 ].join('\n');
 
@@ -319,7 +322,9 @@ class SystemPwshAstWorker {
     try { s._handle?.unref?.(); } catch { /* ignore */ }
   }
 
-          spawnExecutable(exe                               )                   {
+          readyResolve                          ;
+
+          spawnExecutable(exe            )                   {
     return new Promise         ((resolve) => {
       let settled = false;
       let child                                ;
@@ -346,6 +351,7 @@ class SystemPwshAstWorker {
       const finishStart = (ok         )       => {
         if (settled) return;
         settled = true;
+        this.readyResolve = undefined;
         clearTimeout(startTimer);
         resolve(ok);
       };
@@ -367,6 +373,7 @@ class SystemPwshAstWorker {
 
       const onSpawn = ()       => {
         this.child = child;
+        this.readyResolve = () => finishStart(true);
         const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
         this.stdoutRl = rl;
         rl.on('line', (line) => this.handleLine(line));
@@ -375,12 +382,12 @@ class SystemPwshAstWorker {
           if (this.child === child) {
             this.cleanupChild();
           }
+          finishStart(false);
         });
         child.unref();
         this.unrefHandle(child.stdin);
         this.unrefHandle(child.stdout);
         this.unrefHandle(child.stderr);
-        finishStart(true);
       };
 
       child.once('error', onError);
@@ -389,6 +396,7 @@ class SystemPwshAstWorker {
   }
 
           cleanupChild()       {
+    this.readyResolve = undefined;
     this.stdoutRl?.close();
     this.stdoutRl = undefined;
     const c = this.child;
@@ -413,7 +421,6 @@ class SystemPwshAstWorker {
 
     this.startPromise = (async () => {
       if (await this.spawnExecutable('pwsh.exe')) return true;
-      if (await this.spawnExecutable('powershell.exe')) return true;
       this.unavailable = true;
       return false;
     })();
@@ -426,13 +433,14 @@ class SystemPwshAstWorker {
   }
 
           handleLine(line        )       {
-    const trimmed = line.trim();
+    const trimmed = line.replace(/^\uFEFF/, '').trim();
     if (!trimmed) return;
     let parsed   
+                      
                   
                    
                     
-                                    
+                     
                                          
                                                        
                                                  
@@ -448,6 +456,10 @@ class SystemPwshAstWorker {
     } catch {
       return;
     }
+    if (parsed.ready === true) {
+      this.readyResolve?.();
+      return;
+    }
     if (!parsed.id) return;
     const entry = this.pending.get(parsed.id);
     if (!entry) return;
@@ -458,7 +470,7 @@ class SystemPwshAstWorker {
       const errors = normalizeArr(parsed.errors);
       const fileResult                            = {
         ok: Boolean(parsed.ok),
-        shell: parsed.shell === 'powershell' ? 'powershell' : 'pwsh',
+        shell: 'pwsh',
         errorCount: typeof parsed.errorCount === 'number' ? parsed.errorCount : errors.length,
         errors,
         ...(parsed.error ? { error: parsed.error } : {}),
@@ -473,7 +485,7 @@ class SystemPwshAstWorker {
     }
 
     const summary                       = {
-      shell: parsed.shell === 'powershell' ? 'powershell' : 'pwsh',
+      shell: 'pwsh',
       commands: normalizeArr(parsed.commands).map((c) => ({
         ...c,
         elements: normalizeArr(c.elements                                                         ).map((el) => ({
@@ -561,7 +573,7 @@ class SystemPwshAstWorker {
       };
     }
     return this.sendRequest                           (
-      { filePath },
+      { filePath: path.resolve(filePath) },
       {
         ok: false,
         errorCount: 1,

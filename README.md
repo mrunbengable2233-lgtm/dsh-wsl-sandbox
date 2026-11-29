@@ -1,4 +1,4 @@
-# `dsh-wsl-sandbox` — DeepSeek Harness (DSH) WSL 2 内核级沙箱与执行后端 (`v0.3.0`)
+# `dsh-wsl-sandbox` — DeepSeek Harness (DSH) WSL 2 内核级沙箱与执行后端 (`v0.4.0`)
 
 > **语言选择 / Language**: **简体中文** | [**English**](./README.en.md)
 
@@ -26,7 +26,7 @@
 | **`packages/core`** | 纯 TypeScript 实现（**零第三方 npm 运行时依赖**、零 `node-gyp`）：<br>- `node-runtime.ts`：Windows 侧复用 DSH `process.execPath`（支持 `ELECTRON_RUN_AS_NODE=1`），WSL 2 侧优先复用原生 Linux Node `>=22` / 24 LTS 并拦截 `/mnt/*` `.exe` 跨界回弹；<br>- `logger.ts`：SSD 友好 `2.5s`/`64 KiB` 合并 NDJSON 落盘（空闲 `0` FD、`3s` 风暴折叠、`120 条/10s` 限速、`5 MiB × 3` 滚动、`100%` 内存响应 UI 查询、递归密钥脱敏）；<br>- `binding.ts` & `env-sanitizer.ts` & `dangerous-paths.ts`：强会话绑定（WSL 2、`uid > 0`、支持带空格/中文 DIY 发行版名）、单目录共享校验（`/shares/<alias>`）、显式外设节点白名单、环境变量白名单清洗、工作区敏感路径只读锁与深度 `<= 3` `.env*` 归零遮蔽；<br>- `seccomp-bpf.ts` & `bwrap-builder.ts`：纯 TS `x86_64`/`aarch64` cBPF 编译（阻断 `io_uring_*`、`AF_VSOCK`、`AF_PACKET`、`ptrace`、`mount`、`bpf`、`x32` ABI）与 `bwrap` 挂载树（遮蔽 `/mnt`、`/run/WSL`、`~/.dsh`、`~/.config/dsh-wsl-sandbox`、`~/.ssh` 等）；<br>- `pwsh-system-parser.ts` & `pwsh-guard.ts` & `bash-ast-guard.ts`：集成**微软官方 PowerShell 系统 AST 解析器（`[System.Management.Automation.Language.Parser]` 持久只读 Worker）** 与 8 层 `BashAstGuard`，零 Token 拦截套壳混淆、方言误用、手机 Bootloader/ADB 与 Windows 驱动/网卡变更并强制单次锁；<br>- `approval-controller.ts` & `uds-proxy.ts`：`SHA-256` 动作绑定并发单票审批与 `AF_UNIX` 白名单代理（SSRF + DNS Rebinding 防御）。 |
 | **`packages/wsl-runner`** | 部署于 WSL 原生 `ext4`（`~/.local/share/dsh-wsl-sandbox/runner/`，零 `/mnt` 依赖、零 Windows 文件夹占用锁）的常驻 NDJSON RPC Worker：通过内存管道回传结构化日志至宿主统一落盘、`probe`、防符号链接穿越与 `O_NOFOLLOW` 原子文件服务（`ConfinedFsService`）、`bwrap --seccomp 3` + `prlimit` + `(sessionId, terminalId)` 作用域 PGID 隔离回收（`ConfinedProcManager` / `ConfinedTerminalManager`）、`0400` 只读 `wsl.backupConfigs`、以及受管 `UdsAllowlistProxy` 租约看门狗。 |
 | **`packages/dsh-plugin`** | 原生 `@deepseek-ai/dsh@0.2.2-rc.5` Cordis 插件（`cordis.patch.yml` 增量挂载 + 浏览器 `client.js` 原生 `settings.section`）：动态发现多发行版与 WSL Manager 迁移 VHDX、`ensureBound()` 单飞并发与缺失 Runner 自动原生 `ext4` 部署（`stageRunnerIntoWslAsync`）、7 个支持 `AbortController` 的 `wsl_*` 工具、非侵入 `ctx.systemPrompt` 路由（`order: 4200`）、宿主 `tools.guard` + `tools/pre-execute` 单调守卫、`ApprovalBridge`、`0600`+ACL `ConfigStore`、带 DNS Rebinding（`Host`）+ CSRF（`Origin` + `X-DSH-WSL-Client: 1`）防护的 `/wsl-sandbox/api/*` 及 `/wsl-sandbox/ui`（内置中文/英文控制台切换）。 |
-| **`packages/bootstrap`** | 笔记本友好、**零 Docker、零内核编译、零源码编译 `pyenv`** 的多发行版引导套件（覆盖 Ubuntu 26.04/24.04/22.04、Debian、Kali、Fedora、Arch Linux / `archlinux`、openSUSE、Alpine）：<br>- `provision-wsl.sh`：`core`/`standard`/`universal` 三档幂等二进制安装（`profile.json` + 增量清单 `provision-manifest.json`）、`--mirror cn` 国内镜像与 `--proxy`、AppArmor `bwrap` 规则自配置、`--disable-automount`、单发行版 `--terminate` 指引及可逆 `--uninstall`；<br>- `scripts/stage-wsl-runner.mjs`：纯 Node POSIX ustar 流部署 Runner 至原生 `ext4`（带 `.staged-version` 校验）；<br>- `doctor.ts`（`dsh-wsl-doctor`）：实机内核 `seccomp`/配置遮蔽/USBIP 与分档位工具链自检；<br>- `install-dsh-plugin.ps1` / `uninstall-dsh-plugin.ps1`：UTF-8 BOM + CRLF 签名兼容安装与 13 项足迹一站式卸载。 |
+| **`packages/bootstrap`** | 笔记本友好、**零 Docker、零内核编译、零源码编译 `pyenv`** 的多发行版引导套件（覆盖 Ubuntu 26.04/24.04/22.04、Debian、Kali、Fedora、Arch Linux / `archlinux`、openSUSE、Alpine）：<br>- `provision-wsl.sh`：`core`/`standard`/`universal` 三档幂等二进制安装（`profile.json` + 增量清单 `provision-manifest.json`）、`--mirror cn` 国内镜像与 `--proxy`、AppArmor `bwrap` 规则自配置、`--disable-automount`、单发行版 `--terminate` 指引及可逆 `--uninstall`；<br>- `scripts/stage-wsl-runner.mjs`：纯 Node POSIX ustar 流部署 Runner 至原生 `ext4`（带 `.staged-version` 校验）；<br>- `doctor.ts`（`dsh-wsl-doctor`）：实机内核 `seccomp`/配置遮蔽/USBIP 与分档位工具链自检；<br>- `install-dsh-plugin.ps1` / `uninstall-dsh-plugin.ps1`：PowerShell 7 (`#Requires -Version 7.0`) + UTF-8 (无 BOM) + CRLF 安装与 13 项足迹一站式卸载。 |
 
 ---
 
@@ -36,19 +36,19 @@
 
 ### 方式 A：先运行本地安装脚本，再注册插件（推荐日常用户）
 ```powershell
-# 1. 在 Windows PowerShell 7 中预览（零写入，校验 SHA-256）：
-.\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -DryRun
+# 1. 在 PowerShell 7 中预览（零写入，校验 SHA-256）：
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -DryRun
 
 # 2. 确认无误后正式置备环境、只读备份原配置并部署原生 ext4 Runner：
-.\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -UpsertAgentsMd
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -Provision -Profile standard -Mirror cn -UpsertAgentsMd
 
 # 3. 注册插件到 DeepSeek Harness (DSH)：
-dsh plugin --profile web add .\dsh-wsl-sandbox-0.3.0.tgz
-dsh plugin --profile desktop add .\dsh-wsl-sandbox-0.3.0.tgz
+dsh plugin --profile web add .\dsh-wsl-sandbox-0.4.0.tgz
+dsh plugin --profile desktop add .\dsh-wsl-sandbox-0.4.0.tgz
 ```
 
 ### 方式 B：先安装插件 -> 控制台预览脚本 -> 开启「受控 AI 引导通道」
-1. 先导入并启用 `dsh-wsl-sandbox-0.3.0.tgz` 插件（未配齐 WSL 前 `wsl_*` 工具安全处于待就绪态）；
+1. 先导入并启用 `dsh-wsl-sandbox-0.4.0.tgz` 插件（未配齐 WSL 前 `wsl_*` 工具安全处于待就绪态）；
 2. 打开 DSH **设置 -> WSL 2 沙箱**（或 `/wsl-sandbox/ui`），点击 **「预览安装脚本与 SHA-256」**；
 3. 点击 **「开启受控引导通道并复制会话指令」** 并发送给 AI——宿主门禁将严格按 **`1 只读探测 -> 2 -DryRun 预览卡片确认 -> 3 单次审批安装 -> 4 dsh-wsl-doctor 闭环验收（自动关闸）`** 顺序推进。
 

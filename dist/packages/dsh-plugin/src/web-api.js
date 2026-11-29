@@ -204,9 +204,10 @@ function wrapNodeResponse(res                )                  {
       res.end(content);
     },
     text(content        ) {
+      const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
       res.writeHead(code, {
+        ...(hasContentType ? {} : { 'Content-Type': 'text/plain; charset=utf-8' }),
         ...headers,
-        'Content-Type': 'text/plain; charset=utf-8',
         'Content-Length': String(Buffer.byteLength(content, 'utf8')),
       });
       res.end(content);
@@ -320,8 +321,14 @@ export function registerWslSandboxWebApi(ctx                  , deps            
     const pluginRoot = findPluginPackageRoot();
     const bootstrap = deps.sessionManager.getBootstrapChannelState();
     const cfg = deps.configStore.get();
-    const targetDistro = (req.query.distro ?? bootstrap.targetDistro ?? cfg.distro ?? '<YourDistro>').trim();
-    const profile = (req.query.profile ?? cfg.environmentProfile ?? 'standard').trim();
+    const rawDistro = (req.query.distro ?? bootstrap.targetDistro ?? cfg.distro ?? 'Ubuntu-24.04').trim();
+    const targetDistro =
+      rawDistro && !/[\r\n\0'"]/.test(rawDistro) ? rawDistro : 'Ubuntu-24.04';
+    const rawProfile = (req.query.profile ?? cfg.environmentProfile ?? 'standard').trim();
+    const profile =
+      rawProfile === 'core' || rawProfile === 'standard' || rawProfile === 'universal'
+        ? rawProfile
+        : 'standard';
     const mirror = req.query.mirror === 'cn' || (req.query.mirror === undefined && cfg.mirrorCn) ? 'cn' : 'global';
 
     const specs = [
@@ -360,14 +367,21 @@ export function registerWslSandboxWebApi(ctx                  , deps            
       };
     });
 
-    const qDistro = targetDistro.includes(' ') ? `"${targetDistro}"` : targetDistro;
-    const dryRunCommand = `.\\packages\\bootstrap\\install-dsh-plugin.ps1 -NonInteractive -Distro ${qDistro} -Profile ${profile} -Mirror ${mirror} -Provision -DryRun`;
-    const installCommand = `.\\packages\\bootstrap\\install-dsh-plugin.ps1 -NonInteractive -Distro ${qDistro} -Profile ${profile} -Mirror ${mirror} -Provision`;
-    const offlineInstallCommand = `.\\packages\\bootstrap\\install-dsh-plugin.ps1 -NonInteractive -Distro ${qDistro} -Profile ${profile} -Mirror ${mirror} -Provision -Offline`;
+    const psQuote = (s        )         => `'${s.replace(/'/g, "''")}'`;
+    const absInstallPs1 = pluginRoot
+      ? path.join(pluginRoot, 'packages', 'bootstrap', 'install-dsh-plugin.ps1')
+      : '.\\packages\\bootstrap\\install-dsh-plugin.ps1';
+    const rawProxy = (req.query.proxy ?? cfg.upstreamProxy ?? '').trim();
+    const proxyFlag =
+      rawProxy && !/[\r\n\0]/.test(rawProxy) ? ` -Proxy ${psQuote(rawProxy)}` : '';
+    const baseCmd = `pwsh -NoProfile -ExecutionPolicy Bypass -File ${psQuote(absInstallPs1)} -NonInteractive -Distro ${psQuote(targetDistro)} -Profile ${profile} -Mirror ${mirror}${proxyFlag} -Provision`;
+    const dryRunCommand = `${baseCmd} -DryRun`;
+    const installCommand = baseCmd;
+    const offlineInstallCommand = `${baseCmd} -Offline`;
     const recommendedSessionPrompt = [
       `请按照 dsh-wsl-env-setup 四步安全协议协助完成目标 WSL 2 发行版「${targetDistro}」的环境初始化：`,
       '1. 先只读探测并向我确认目标发行版、环境档位（core/standard/universal）与国内镜像源；',
-      '2. 先独立执行带 -DryRun 的预览命令，并将《安装脚本与变更预览卡片》按固定格式发给我确认；',
+      '2. 先在 PowerShell 7 独立执行带 -DryRun 的预览命令，并将《安装脚本与变更预览卡片》按固定格式发给我确认；',
       '3. 在我明确确认后再申请真实安装单次审批；',
       '4. 安装完成后运行 dsh-wsl-doctor --strict-wsl2 --json 验收闭环。',
     ].join('\n');
@@ -434,6 +448,20 @@ export function registerWslSandboxWebApi(ctx                  , deps            
   add('POST', '/wsl-sandbox/api/env-unmask', (req, res) => {
     const body = (req.body ?? {})                                                  ;
     const ws = String(body.workspaceRoot ?? '').trim();
+    const isValidPosixWs =
+      ws.startsWith('/') &&
+      !ws.includes('\0') &&
+      !/[\r\n]/.test(ws) &&
+      ws !== '/mnt' &&
+      !ws.startsWith('/mnt/') &&
+      !ws.split('/').includes('..');
+    if (!isValidPosixWs) {
+      res.status(400).json({
+        ok: false,
+        error: { code: 'INVALID_SETUP', message: 'Invalid WSL POSIX workspaceRoot for env-unmask' },
+      });
+      return;
+    }
     const cur = deps.configStore.get().unmaskedEnvWorkspaces;
     const next = body.unmasked ? [...new Set([...cur, ws])] : cur.filter((x) => x !== ws);
     const updated = deps.configStore.updateBasic({ unmaskedEnvWorkspaces: next });
@@ -590,11 +618,15 @@ export function registerWslSandboxWebApi(ctx                  , deps            
   });
 
   add('GET', '/wsl-sandbox/api/processes', async (_req, res) => {
+    if (!deps.sessionManager.isRunnerActive()) {
+      res.status(200).json({ ok: true, runnerActive: false, processes: [], active: [], terminals: [] });
+      return;
+    }
     try {
       const info = await deps.sessionManager.callRpc('proc.list', {}, 6_000);
-      res.status(200).json({ ok: true, ...(typeof info === 'object' && info ? info : {}) });
+      res.status(200).json({ ok: true, runnerActive: true, ...(typeof info === 'object' && info ? info : {}) });
     } catch {
-      res.status(200).json({ ok: true, active: [], terminals: [] });
+      res.status(200).json({ ok: true, runnerActive: false, processes: [], active: [], terminals: [] });
     }
   });
 
@@ -811,9 +843,15 @@ export function registerWslSandboxWebApi(ctx                  , deps            
       isFileTarget = Boolean(body.selectFile);
     } else {
       const resolvedTarget = path.resolve(rawTarget);
-      const normDir = resolvedBackupDir.endsWith(path.sep) ? resolvedBackupDir : resolvedBackupDir + path.sep;
-      const isDirItself = resolvedTarget === resolvedBackupDir;
-      const isChildOfBackupDir = resolvedTarget.startsWith(normDir);
+      const isDirItself =
+        process.platform === 'win32'
+          ? resolvedTarget.toLowerCase() === resolvedBackupDir.toLowerCase()
+          : resolvedTarget === resolvedBackupDir;
+      const relFromBackup = path.relative(resolvedBackupDir, resolvedTarget);
+      const isChildOfBackupDir =
+        relFromBackup !== '' &&
+        !relFromBackup.startsWith('..') &&
+        !path.isAbsolute(relFromBackup);
       if (!isDirItself && !isChildOfBackupDir) {
         failSandbox(
           'POLICY_BLOCK',
@@ -892,16 +930,19 @@ export function registerWslSandboxWebApi(ctx                  , deps            
       return;
     }
     const psScript = [
-      'Add-Type -AssemblyName System.Windows.Forms;',
-      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
-      '$dlg.Description = "选择原始 WSL 配置文件备份保存目录";',
-      '$dlg.ShowNewFolderButton = $true;',
-      'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $dlg.SelectedPath }',
-    ].join(' ');
+      '$utf8 = [System.Text.UTF8Encoding]::new($false)',
+      '[Console]::OutputEncoding = $utf8',
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+      '$dlg.Description = "选择原始 WSL 配置文件备份保存目录"',
+      '$dlg.ShowNewFolderButton = $true',
+      'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
+    ].join('\n');
+    const encodedPs = Buffer.from(psScript, 'utf16le').toString('base64');
     const chosen = await new Promise        ((resolve) => {
       let child;
       try {
-        child = spawn('powershell.exe', ['-NoProfile', '-Sta', '-Command', psScript], {
+        child = spawn('pwsh.exe', ['-NoProfile', '-Sta', '-EncodedCommand', encodedPs], {
           stdio: ['ignore', 'pipe', 'ignore'],
           shell: false,
           windowsHide: false,
@@ -971,8 +1012,30 @@ export function registerWslSandboxWebApi(ctx                  , deps            
                         
                                
      ;
-    if (!body.decision) {
-      res.status(400).json({ ok: false, error: { code: 'INVALID_ACTION', message: 'Missing decision field' } });
+    if (
+      !body.decision ||
+      (body.decision !== 'allow-once' &&
+        body.decision !== 'allow-session-rule' &&
+        body.decision !== 'deny' &&
+        body.decision !== 'deny-with-guidance')
+    ) {
+      res.status(400).json({ ok: false, error: { code: 'INVALID_ACTION', message: 'Invalid or missing decision field' } });
+      return;
+    }
+    if (body.guidance !== undefined && typeof body.guidance !== 'string') {
+      res.status(400).json({ ok: false, error: { code: 'INVALID_ACTION', message: 'Invalid guidance field (must be string)' } });
+      return;
+    }
+    if (
+      body.sessionPrefix !== undefined &&
+      (!Array.isArray(body.sessionPrefix) ||
+        body.sessionPrefix.length === 0 ||
+        !body.sessionPrefix.every((x) => typeof x === 'string' && x.trim().length > 0))
+    ) {
+      res.status(400).json({
+        ok: false,
+        error: { code: 'INVALID_ACTION', message: 'Invalid sessionPrefix field (must be non-empty string[])' },
+      });
       return;
     }
     const found = deps.approvalBridge.decidePending(requestId, body.decision, {
@@ -1150,7 +1213,7 @@ export function registerWslSandboxWebApi(ctx                  , deps            
     let doc                          = {};
     if (fs.existsSync(manifestPath)) {
       try {
-        doc = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))                           ;
+        doc = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''))                           ;
       } catch {
         doc = {};
       }
@@ -1181,6 +1244,21 @@ export function registerWslSandboxWebApi(ctx                  , deps            
     const explicitRoot = body.projectRoot?.trim();
     if (explicitRoot || cfg.transportMode !== 'wsl') {
       const targetDir = explicitRoot || cfg.workspaceRoot;
+      if (explicitRoot) {
+        if (explicitRoot.includes('\0') || /[\r\n]/.test(explicitRoot)) {
+          res.status(400).json({ ok: false, error: { code: 'INVALID_SETUP', message: 'Invalid projectRoot' } });
+          return;
+        }
+        try {
+          if (!fs.statSync(path.resolve(explicitRoot)).isDirectory()) {
+            res.status(400).json({ ok: false, error: { code: 'INVALID_SETUP', message: 'projectRoot is not a directory' } });
+            return;
+          }
+        } catch {
+          res.status(400).json({ ok: false, error: { code: 'INVALID_SETUP', message: 'projectRoot directory does not exist' } });
+          return;
+        }
+      }
       const result = upsertAgentsMdWslSection(targetDir, {
         distro: cfg.distro,
         workspaceRoot: cfg.workspaceRoot,
@@ -1271,7 +1349,7 @@ export function registerWslSandboxWebApi(ctx                  , deps            
     let installManifest                                 = null;
     if (fs.existsSync(manifestPath)) {
       try {
-        installManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))                           ;
+        installManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''))                           ;
       } catch {
         installManifest = null;
       }
@@ -1318,9 +1396,9 @@ export function registerWslSandboxWebApi(ctx                  , deps            
       },
       wsl: wslFootprint,
       uninstallCommands: {
-        windowsSafe: '.\\packages\\bootstrap\\uninstall-dsh-plugin.ps1',
-        windowsDryRun: '.\\packages\\bootstrap\\uninstall-dsh-plugin.ps1 -DryRun',
-        windowsPurgeToolchains: '.\\packages\\bootstrap\\uninstall-dsh-plugin.ps1 -PurgeToolchains',
+        windowsSafe: "pwsh -NoProfile -ExecutionPolicy Bypass -File '.\\packages\\bootstrap\\uninstall-dsh-plugin.ps1'",
+        windowsDryRun: "pwsh -NoProfile -ExecutionPolicy Bypass -File '.\\packages\\bootstrap\\uninstall-dsh-plugin.ps1' -DryRun",
+        windowsPurgeToolchains: "pwsh -NoProfile -ExecutionPolicy Bypass -File '.\\packages\\bootstrap\\uninstall-dsh-plugin.ps1' -PurgeToolchains",
         wslOnly: 'bash ~/.local/share/dsh-wsl-sandbox/runner/packages/bootstrap/provision-wsl.sh --uninstall',
       },
     });

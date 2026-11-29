@@ -28,7 +28,7 @@
 #### 步骤 2/4：强制 `-DryRun` 预览与固定格式确认卡片
 先独立运行一次 `-DryRun` 预览命令（不写入配置、不改动系统）：
 ```powershell
-.\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <目标发行版> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -DryRun
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <目标发行版> -Profile <core|standard|universal> -Mirror <global|cn> -Provision -DryRun
 ```
 执行完成后，按固定格式向用户展示确认卡片并**等待用户回复同意**：
 ```markdown
@@ -39,14 +39,14 @@
 - **原始 WSL 配置只读备份**：`%USERPROFILE%\.wslconfig` 与 `/etc/wsl.conf` -> `<backupDir>`
 - **原生 ext4 部署路径**：`$HOME/.local/share/dsh-wsl-sandbox/runner/`
 - **脚本 SHA-256 与 `-DryRun` 摘要**：<附上刚才 -DryRun 输出的 SHA-256 与计划命令>
-- **将申请单次审批的命令**：`.\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <Distro> -Profile <...> -Mirror <...> -Provision`
+- **将申请单次审批的命令**：`pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <Distro> -Profile <...> -Mirror <...> -Provision`
 请确认后回复“确认安装”。
 ```
 
 #### 步骤 3/4：分步单次人工审批安装
 仅在用户明确回复同意后，申请执行真实安装（每次均走人类单次 `allow-once` 审批；若需分步可加 `-Step base|cli|node|python|go|rust|extra`）：
 ```powershell
-.\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <目标发行版> -Profile <core|standard|universal> -Mirror <global|cn> -Provision
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\packages\bootstrap\install-dsh-plugin.ps1 -NonInteractive -Distro <目标发行版> -Profile <core|standard|universal> -Mirror <global|cn> -Provision
 ```
 
 #### 步骤 4/4：闭环实机验收

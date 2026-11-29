@@ -69,6 +69,7 @@ export interface BridgeRequestOptions {
  */
 export class ApprovalBridge {
   private readonly controller: ApprovalController;
+  private readonly hostFallbackController: ApprovalController;
   private readonly configStore?: ConfigStore;
   private readonly getPolicyMode: () => ApprovalPolicyMode;
   private hostApproval?: DshApprovalService;
@@ -91,24 +92,31 @@ export class ApprovalBridge {
     this.onPendingAdded = options.onPendingAdded;
     this.onPendingResolved = options.onPendingResolved;
 
-    this.controller = new ApprovalController({
-      ttlMs: options.ttlMs ?? options.configStore?.get().approvalTimeoutMs ?? 60_000,
-      onAudit: (rec) => {
-        options.onAudit?.(rec);
-        const outcome = String(rec.outcome ?? 'unknown');
-        this.logger?.log(outcome.startsWith('allowed') ? 'info' : 'warn', {
-          component: 'approval',
-          event: 'approval.audit',
-          message: `Approval ${outcome} for ${rec.kind}: ${rec.summary}`,
-          data: {
-            requestId: rec.requestId,
-            kind: rec.kind,
-            outcome,
-          },
-        });
-      },
-      reviewer: (envelope) => this.reviewEnvelope(envelope),
-    });
+    const makeController = () =>
+      new ApprovalController({
+        ttlMs: options.ttlMs ?? options.configStore?.get().approvalTimeoutMs ?? 60_000,
+        getTtlMs:
+          options.ttlMs === undefined && options.configStore
+            ? () => options.configStore!.get().approvalTimeoutMs
+            : undefined,
+        onAudit: (rec) => {
+          options.onAudit?.(rec);
+          const outcome = String(rec.outcome ?? 'unknown');
+          this.logger?.log(outcome.startsWith('allowed') ? 'info' : 'warn', {
+            component: 'approval',
+            event: 'approval.audit',
+            message: `Approval ${outcome} for ${rec.kind}: ${rec.summary}`,
+            data: {
+              requestId: rec.requestId,
+              kind: rec.kind,
+              outcome,
+            },
+          });
+        },
+        reviewer: (envelope) => this.reviewEnvelope(envelope),
+      });
+    this.controller = makeController();
+    this.hostFallbackController = makeController();
   }
 
   setHostApproval(service: DshApprovalService | undefined): void {
@@ -146,7 +154,7 @@ export class ApprovalBridge {
       this.onPendingResolved?.(id, 'aborted');
       waiting.reject(new Error(reason ?? 'Approval invalidated'));
     }
-    return this.controller.invalidate();
+    return this.controller.invalidate() + this.hostFallbackController.invalidate();
   }
 
   listPending(): PendingQueueItem[] {
@@ -154,15 +162,18 @@ export class ApprovalBridge {
   }
 
   getAuditLog(): readonly ApprovalAuditRecord[] {
-    return this.controller.getAuditLog();
+    return [...this.controller.getAuditLog(), ...this.hostFallbackController.getAuditLog()].sort((a, b) =>
+      a.timestamp.localeCompare(b.timestamp),
+    );
   }
 
   getSessionRules(): readonly string[][] {
-    return this.controller.getSessionRules();
+    return [...this.controller.getSessionRules(), ...this.hostFallbackController.getSessionRules()];
   }
 
   clearSessionRules(): void {
     this.controller.clearSessionRules();
+    this.hostFallbackController.clearSessionRules();
   }
 
   decidePending(
@@ -221,8 +232,10 @@ export class ApprovalBridge {
       };
     }
 
-    if (this.controller.getBinding() !== binding) {
-      this.controller.bind(binding);
+    const targetController =
+      binding.sessionId === 'host-pwsh-fallback' ? this.hostFallbackController : this.controller;
+    if (targetController.getBinding() !== binding) {
+      targetController.bind(binding);
     }
 
     this.requestMeta.set(action, {
@@ -234,7 +247,7 @@ export class ApprovalBridge {
     });
 
     try {
-      return await this.controller.authorize(action, opts?.callerSignal);
+      return await targetController.authorize(action, opts?.callerSignal);
     } finally {
       this.requestMeta.delete(action);
     }

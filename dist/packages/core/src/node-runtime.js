@@ -206,25 +206,38 @@ export function findLocalLinuxSharedNode(homeDir = os.homedir())                
  * 随后以 `exec` 原地替换进程（保持精确 PID，零 Shell 字符串插值）。
  */
 export const WSL_SHARED_NODE_EXEC_SH = [
-  'case "${HOME:-}" in ""|/mnt/*) PW_HOME="$(awk -F: -v u="$(id -un)" \'$1 == u { print $6; exit }\' /etc/passwd 2>/dev/null || true)"; [ -n "$PW_HOME" ] && export HOME="$PW_HOME" ;; esac',
+  'case "${HOME:-}" in',
+  '  ""|[!/]*|/mnt/*)',
+  '    PW_USER="$(id -un 2>/dev/null || true)"',
+  '    PW_HOME="$(awk -F: -v u="$PW_USER" \'$1 == u { print $6; exit }\' /etc/passwd 2>/dev/null || true)"',
+  '    if [ -z "$PW_HOME" ] && command -v getent >/dev/null 2>&1 && [ -n "$PW_USER" ]; then',
+  '      PW_HOME="$(getent passwd "$PW_USER" 2>/dev/null | awk -F: \'{ print $6; exit }\' || true)"',
+  '    fi',
+  '    case "$PW_HOME" in /*) export HOME="$PW_HOME" ;; esac',
+  '    ;;',
+  'esac',
   'cd "$HOME" 2>/dev/null || true',
   'NODE_SPEC="$1"',
   'TARGET_SCRIPT="$2"',
   'shift 2',
   '[ -f "$HOME/.dsh-wsl-env.sh" ] && . "$HOME/.dsh-wsl-env.sh" >/dev/null 2>&1 || true',
+  'unset NODE_OPTIONS',
   'NIX_USER="${USER:-${HOME##*/}}"',
   // 剥离所有 /mnt/* Windows PATH 条目，杜绝误调 Windows node.exe
   'CLEAN_PATH=""',
+  'WAS_NOGLOB=0; case "$-" in *f*) WAS_NOGLOB=1 ;; esac',
+  'set -f',
   'OLD_IFS="$IFS"; IFS=":"',
   'for p in $PATH; do',
   '  case "$p" in /mnt/*|"") ;; *) CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$p" ;; esac',
   'done',
   'IFS="$OLD_IFS"',
+  '[ "$WAS_NOGLOB" -eq 0 ] && set +f',
   'EXTRA_PATH="$HOME/.dsh/runtime/bin:$HOME/.local/share/dsh/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin:$HOME/.local/share/dsh-wsl-sandbox/toolchains/go/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.nvm/current/bin:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.fnm/aliases/default/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.nix-profile/bin:/etc/profiles/per-user/$NIX_USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/dsh-toolchain/shims:/opt/dsh-toolchain/bin:/usr/local/bin:/usr/bin:/bin"',
   'export PATH="$EXTRA_PATH${CLEAN_PATH:+:$CLEAN_PATH}"',
   'is_valid_node() {',
   '  c="$1"',
-  '  [ -n "$c" ] && [ -x "$c" ] || return 1',
+  '  [ -n "$c" ] && [ -x "$c" ] && [ ! -d "$c" ] || return 1',
   '  case "$c" in /mnt/*|*.exe|*.EXE) return 1 ;; esac',
   '  if command -v readlink >/dev/null 2>&1; then',
   '    rp="$(readlink -f "$c" 2>/dev/null || printf "%s" "$c")"',
@@ -237,36 +250,47 @@ export const WSL_SHARED_NODE_EXEC_SH = [
   '}',
   'NODE_BIN=""',
   'if [ -n "$NODE_SPEC" ] && [ "$NODE_SPEC" != "auto" ] && [ "$NODE_SPEC" != "node" ]; then',
-  '  NODE_BIN="$NODE_SPEC"',
+  '  case "$NODE_SPEC" in',
+  '    */*) NODE_CAND="$NODE_SPEC" ;;',
+  '    *) NODE_CAND="$(command -v "$NODE_SPEC" 2>/dev/null || printf "%s" "$NODE_SPEC")" ;;',
+  '  esac',
+  '  if is_valid_node "$NODE_CAND"; then',
+  '    NODE_BIN="$NODE_CAND"',
+  '  else',
+  '    echo "[dsh-wsl-sandbox] Configured wslNodePath is missing, <v20, or on Windows /mnt: $NODE_SPEC" >&2',
+  '    exit 127',
+  '  fi',
   'else',
   '  for d in "$HOME/.dsh/runtime/bin" "$HOME/.local/share/dsh/node/bin" "$HOME/.local/share/dsh-wsl-sandbox/toolchains/node/bin" "$HOME/.local/share/mise/shims" "$HOME/.local/bin" "$HOME/.nvm/current/bin" "$HOME/.local/share/fnm/aliases/default/bin" "$HOME/.fnm/aliases/default/bin" "$HOME/.volta/bin" "$HOME/.asdf/shims" "$HOME/.nix-profile/bin" "/etc/profiles/per-user/$NIX_USER/bin" "/run/current-system/sw/bin"; do',
   '    if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
   '  done',
   '  if [ -z "$NODE_BIN" ] && [ -d "$HOME/.nvm/versions/node" ]; then',
-  '    for d in $(ls -1d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V -r 2>/dev/null || ls -1dr "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null); do',
+  '    for d in $(ls -1d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V -r 2>/dev/null || ls -1dr "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null || true); do',
   '      if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
   '    done',
   '  fi',
   '  if [ -z "$NODE_BIN" ]; then',
-  '    for d in $(ls -1d "$HOME"/.local/share/fnm/node-versions/v*/installation/bin "$HOME"/.fnm/node-versions/v*/installation/bin "$HOME"/.asdf/installs/nodejs/*/bin 2>/dev/null | sort -V -r 2>/dev/null || true); do',
+  '    for d in $(ls -1d "$HOME"/.local/share/fnm/node-versions/v*/installation/bin "$HOME"/.fnm/node-versions/v*/installation/bin "$HOME"/.asdf/installs/nodejs/*/bin 2>/dev/null | sort -V -r 2>/dev/null || ls -1dr "$HOME"/.local/share/fnm/node-versions/v*/installation/bin "$HOME"/.fnm/node-versions/v*/installation/bin "$HOME"/.asdf/installs/nodejs/*/bin 2>/dev/null || true); do',
   '      if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
   '    done',
   '  fi',
   '  if [ -z "$NODE_BIN" ]; then',
+  '    WAS_NOGLOB=0; case "$-" in *f*) WAS_NOGLOB=1 ;; esac',
+  '    set -f',
   '    OLD_IFS="$IFS"; IFS=":"',
   '    for d in $PATH; do',
   '      if is_valid_node "$d/node"; then NODE_BIN="$d/node"; break; fi',
   '    done',
   '    IFS="$OLD_IFS"',
+  '    [ "$WAS_NOGLOB" -eq 0 ] && set +f',
   '  fi',
   'fi',
   'if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then',
   '  echo "[dsh-wsl-sandbox] No Linux Node.js (>=20 / 22 / 24 LTS) found inside WSL. Run provision-wsl.sh --step node to install or link a shared Node runtime." >&2',
   '  exit 127',
   'fi',
-  'unset NODE_OPTIONS',
-  'exec "$NODE_BIN" "$TARGET_SCRIPT" "$@"',
-].join('; ');
+  'exec "$NODE_BIN" "$TARGET_SCRIPT" "$@" <&3 3<&-',
+].join('\n');
 
 function posixSingleQuote(value        )         {
   return `'${value.replace(/'/g, "'\\''")}'`;
@@ -307,11 +331,14 @@ export function buildWslNodeSpawnArgs(options
   }
   const positionalArgs = [nodeSpec, options.scriptPath, ...(options.scriptArgs ?? [])].map(posixSingleQuote).join(' ');
   scriptLines.push(`set -- ${positionalArgs}`);
-  scriptLines.push(`${WSL_SHARED_NODE_EXEC_SH} <&3 3<&-`);
+  scriptLines.push(WSL_SHARED_NODE_EXEC_SH);
 
   const b64 = Buffer.from(scriptLines.join('\n') + '\n', 'utf8').toString('base64');
   const bootstrapCmd =
     'export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin; ' +
+    'command -v base64 >/dev/null 2>&1 || exit 126; ' +
+    'printf %s YQ== | base64 -d >/dev/null 2>&1 || exit 126; ' +
+    `printf %s ${b64} | base64 -d >/dev/null 2>&1 || exit 126; ` +
     `exec 3<&0; printf %s ${b64} | base64 -d | /bin/sh`;
 
   args.push('-e', '/bin/sh', '-c', bootstrapCmd, 'dsh-wsl-node');

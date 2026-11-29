@@ -70,6 +70,9 @@ export const X86_64_SYSCALLS               = {
   clone3: 435,
   deniedSyscalls: [
     101, // ptrace
+    103, // syslog
+    135, // personality
+    154, // modify_ldt
     155, // pivot_root
     161, // chroot
     163, // acct
@@ -106,6 +109,7 @@ export const X86_64_SYSCALLS               = {
     433, // fspick
     442, // mount_setattr
     443, // quotactl_fd
+    467, // open_tree_attr
   ],
 };
 
@@ -124,10 +128,12 @@ export const AARCH64_SYSCALLS               = {
     51,  // chroot
     60,  // quotactl
     89,  // acct
+    92,  // personality
     97,  // unshare
     104, // kexec_load
     105, // init_module
     106, // delete_module
+    116, // syslog
     117, // ptrace
     142, // reboot
     217, // add_key
@@ -155,6 +161,7 @@ export const AARCH64_SYSCALLS               = {
     433, // fspick
     442, // mount_setattr
     443, // quotactl_fd
+    467, // open_tree_attr
   ],
 };
 

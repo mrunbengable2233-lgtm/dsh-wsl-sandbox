@@ -41,9 +41,17 @@ export const DEFAULT_DEV_DOMAIN_ALLOWLIST: readonly string[] = [
   'proxy.golang.org',
   'sum.golang.org',
   'goproxy.cn',
+  'go.dev',
+  'golang.org',
+  'deb.debian.org',
+  'security.debian.org',
+  'ftp.debian.org',
   'archive.ubuntu.com',
   'security.ubuntu.com',
   'deb.nodesource.com',
+  'nodejs.org',
+  'dl.google.com',
+  'mirrors.ustc.edu.cn',
   'mise.jdx.dev',
   'astral.sh',
   'sh.rustup.rs',
@@ -135,10 +143,46 @@ function ipMatchesCidrs(ip: string, cidrs: readonly ParsedCidr[]): boolean {
 function stripIpBracketsAndZone(rawIp: string): string {
   let ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
   const zoneIdx = ip.indexOf('%');
-  if (zoneIdx !== -1) {
+  if (zoneIdx !== -1 && (net.isIPv6(ip.slice(0, zoneIdx)) || ip.includes(':'))) {
     ip = ip.slice(0, zoneIdx);
   }
-  return ip;
+  return ip.replace(/\.+$/, '');
+}
+
+function tryParseNonCanonicalIpv4(rawHost: string): string | null {
+  const h = stripIpBracketsAndZone(rawHost);
+  if (!h || net.isIPv4(h) || net.isIPv6(h)) return null;
+  // Detect decimal integer, octal (0177.0.0.1), hex (0x7f000001 / 0x7f.1), or short IPv4 (127.1)
+  if (!/^(?:0x[0-9a-f]+|0[0-7]*|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]*|\d+)){0,3}$/i.test(h)) {
+    return null;
+  }
+  const parsePart = (seg: string): number | null => {
+    if (/^0x[0-9a-f]+$/i.test(seg)) return Number.parseInt(seg.slice(2), 16);
+    if (/^0[0-7]+$/.test(seg)) return Number.parseInt(seg, 8);
+    if (/^\d+$/.test(seg)) return Number.parseInt(seg, 10);
+    return null;
+  };
+  const parts = h.split('.');
+  const nums: number[] = [];
+  for (const seg of parts) {
+    const n = parsePart(seg);
+    if (n === null || !Number.isFinite(n) || n < 0 || n > 0xffffffff) return null;
+    nums.push(n);
+  }
+  let val: number;
+  if (nums.length === 1) {
+    val = nums[0]!;
+  } else if (nums.length === 2) {
+    if (nums[0]! > 0xff || nums[1]! > 0xffffff) return null;
+    val = ((nums[0]! << 24) | nums[1]!) >>> 0;
+  } else if (nums.length === 3) {
+    if (nums[0]! > 0xff || nums[1]! > 0xff || nums[2]! > 0xffff) return null;
+    val = ((nums[0]! << 24) | (nums[1]! << 16) | nums[2]!) >>> 0;
+  } else {
+    if (nums.some((n) => n > 0xff)) return null;
+    val = ((nums[0]! << 24) | (nums[1]! << 16) | (nums[2]! << 8) | nums[3]!) >>> 0;
+  }
+  return `${(val >>> 24) & 0xff}.${(val >>> 16) & 0xff}.${(val >>> 8) & 0xff}.${val & 0xff}`;
 }
 
 function expandIpv6Hextets(ip: string): number[] | null {
@@ -205,8 +249,10 @@ function canonicalizeIp(rawIp: string): string {
 
 export function isPrivateOrLoopbackIp(rawIp: string): boolean {
   const ip = stripIpBracketsAndZone(rawIp);
-  if (net.isIPv4(ip)) {
-    return PRIVATE_BLOCKLIST.check(ip, 'ipv4') || ipMatchesCidrs(ip, PRIVATE_IPV4_CIDRS);
+  const nonCanonV4 = tryParseNonCanonicalIpv4(ip);
+  const effectiveV4 = net.isIPv4(ip) ? ip : nonCanonV4;
+  if (effectiveV4) {
+    return PRIVATE_BLOCKLIST.check(effectiveV4, 'ipv4') || ipMatchesCidrs(effectiveV4, PRIVATE_IPV4_CIDRS);
   }
   if (net.isIPv6(ip)) {
     if (PRIVATE_BLOCKLIST.check(ip, 'ipv6')) return true;
@@ -217,23 +263,37 @@ export function isPrivateOrLoopbackIp(rawIp: string): boolean {
     // ::ffff:0:0/96 IPv4-mapped IPv6 (including hex forms like ::ffff:7f00:1)
     if (zeroFirstFive && hextets[5] === 0xffff) {
       const innerV4 = hextetsToIpv4(hextets[6]!, hextets[7]!);
-      return PRIVATE_BLOCKLIST.check(innerV4, 'ipv4');
+      return PRIVATE_BLOCKLIST.check(innerV4, 'ipv4') || ipMatchesCidrs(innerV4, PRIVATE_IPV4_CIDRS);
     }
     // Deprecated IPv4-compatible ::/96
     if (zeroFirstFive && hextets[5] === 0) {
       const innerV4 = hextetsToIpv4(hextets[6]!, hextets[7]!);
-      return PRIVATE_BLOCKLIST.check(innerV4, 'ipv4');
+      return PRIVATE_BLOCKLIST.check(innerV4, 'ipv4') || ipMatchesCidrs(innerV4, PRIVATE_IPV4_CIDRS);
     }
-    // 64:ff9b::/96 NAT64 (block both prefix and embedded IPv4)
-    if (
-      hextets[0] === 0x0064 &&
-      hextets[1] === 0xff9b &&
-      hextets[2] === 0 &&
-      hextets[3] === 0 &&
-      hextets[4] === 0 &&
-      hextets[5] === 0
-    ) {
+    // Site-local deprecated fec0::/10
+    if ((hextets[0]! & 0xffc0) === 0xfec0) {
       return true;
+    }
+    // 64:ff9b::/96 and local-use translator 64:ff9b:1::/48 NAT64
+    if (hextets[0] === 0x0064 && hextets[1] === 0xff9b) {
+      if (hextets[2] === 0x0001) return true;
+      if (hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0) {
+        return true;
+      }
+    }
+    // 2002::/16 6to4 (embedded IPv4 in hextets[1], hextets[2])
+    if (hextets[0] === 0x2002) {
+      const innerV4 = hextetsToIpv4(hextets[1]!, hextets[2]!);
+      if (PRIVATE_BLOCKLIST.check(innerV4, 'ipv4') || ipMatchesCidrs(innerV4, PRIVATE_IPV4_CIDRS)) {
+        return true;
+      }
+    }
+    // 2001:0000::/32 Teredo (inverted client IPv4 in hextets[6], hextets[7])
+    if (hextets[0] === 0x2001 && hextets[1] === 0x0000) {
+      const innerV4 = hextetsToIpv4((~hextets[6]!) & 0xffff, (~hextets[7]!) & 0xffff);
+      if (PRIVATE_BLOCKLIST.check(innerV4, 'ipv4') || ipMatchesCidrs(innerV4, PRIVATE_IPV4_CIDRS)) {
+        return true;
+      }
     }
     return false;
   }
@@ -271,12 +331,34 @@ export async function evaluateProxyTarget(
     readonly hasUpstreamProxy?: boolean;
   },
 ): Promise<TargetPolicyVerdict> {
-  const host = stripIpBracketsAndZone(rawHost);
+  const trimmedRaw = rawHost.trim().toLowerCase();
+  if (/[\s\0]/.test(trimmedRaw)) {
+    return { allowed: false, reason: `Invalid target host or port: ${rawHost}:${port}` };
+  }
+  if (trimmedRaw.includes('%')) {
+    const pctAllowed = /^\[?[0-9a-f:]+%[a-z0-9_.-]+\]?$/i.test(trimmedRaw);
+    if (!pctAllowed) {
+      return {
+        allowed: false,
+        reason: `SSRF blocked: percent-encoded hostname '${rawHost}' rejected`,
+        isSsrfBlocked: true,
+      };
+    }
+  }
+  const strippedHost = stripIpBracketsAndZone(rawHost);
+  const canonicalV4FromAlt = tryParseNonCanonicalIpv4(strippedHost);
+  const host = canonicalV4FromAlt ?? strippedHost;
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
     return { allowed: false, reason: `Invalid target host or port: ${rawHost}:${port}` };
   }
 
-  const isLocalhostName = host === 'localhost' || host.endsWith('.localhost') || host === 'host.docker.internal';
+  const isLocalhostName =
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'localhost.localdomain' ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback' ||
+    host === 'host.docker.internal';
   const literalIpType = net.isIP(host);
 
   const checkLocalLab = (ipList: readonly string[]): boolean => {
@@ -600,6 +682,61 @@ function connectViaSocks5Upstream(
   });
 }
 
+const HOP_BY_HOP_HEADERS = [
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'upgrade',
+] as const;
+
+function stripHopByHopHeaders(
+  headers: Readonly<Record<string, string | string[] | undefined>>,
+): Record<string, string | string[] | undefined> {
+  const out: Record<string, string | string[] | undefined> = { ...headers };
+  const connVal = out.connection;
+  const connList = typeof connVal === 'string'
+    ? connVal.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : Array.isArray(connVal)
+      ? connVal.join(',').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : [];
+  for (const h of HOP_BY_HOP_HEADERS) delete out[h];
+  for (const h of connList) delete out[h];
+  return out;
+}
+
+function parseConnectAuthority(authority: string): { host: string; port: number } | null {
+  const raw = authority.trim();
+  if (!raw || /[\s/@\\]/.test(raw)) return null;
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx <= 1) return null;
+    const host = raw.slice(1, closeIdx);
+    const rest = raw.slice(closeIdx + 1);
+    if (!rest) return { host, port: 443 };
+    if (!rest.startsWith(':')) return null;
+    const portStr = rest.slice(1);
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    const port = Number(portStr);
+    return port >= 1 && port <= 65535 ? { host, port } : null;
+  }
+  const firstColon = raw.indexOf(':');
+  const lastColon = raw.lastIndexOf(':');
+  if (firstColon === -1) return { host: raw, port: 443 };
+  if (firstColon !== lastColon) {
+    // Bare IPv6 without brackets (must still be valid IPv6 literal)
+    return net.isIPv6(raw) ? { host: raw, port: 443 } : null;
+  }
+  const host = raw.slice(0, firstColon);
+  const portStr = raw.slice(firstColon + 1);
+  if (!host || !/^\d{1,5}$/.test(portStr)) return null;
+  const port = Number(portStr);
+  return port >= 1 && port <= 65535 ? { host, port } : null;
+}
+
 export class UdsAllowlistProxy {
   private readonly socketPath: string;
   private readonly baseAllowedDomains: readonly string[];
@@ -776,8 +913,7 @@ export class UdsAllowlistProxy {
 
         if (useUpstreamHttp && this.upstreamUrl) {
           this.onAllowed?.({ host, port, via: 'upstream-http' });
-          const upstreamHeaders: Record<string, string | string[] | undefined> = { ...req.headers };
-          delete upstreamHeaders['proxy-connection'];
+          const upstreamHeaders = stripHopByHopHeaders(req.headers);
           if (this.upstreamUrl.username || this.upstreamUrl.password) {
             const token = Buffer.from(
               `${decodeURIComponent(this.upstreamUrl.username)}:${decodeURIComponent(this.upstreamUrl.password)}`,
@@ -816,9 +952,7 @@ export class UdsAllowlistProxy {
         this.trackSocket(socket);
         this.onAllowed?.({ host, port, via });
 
-        const reqHeaders: Record<string, string | string[] | undefined> = { ...req.headers };
-        delete reqHeaders['proxy-connection'];
-        delete reqHeaders['proxy-authorization'];
+        const reqHeaders = stripHopByHopHeaders(req.headers);
 
         const outReq = http.request(
           {
@@ -862,10 +996,15 @@ export class UdsAllowlistProxy {
       clientSocket.on('error', () => {});
       this.trackSocket(clientSocket);
       try {
-        const authority = req.url ?? '';
-        const lastColon = authority.lastIndexOf(':');
-        const host = lastColon > 0 ? authority.slice(0, lastColon).replace(/^\[|\]$/g, '') : authority;
-        const port = lastColon > 0 ? Number(authority.slice(lastColon + 1)) : 443;
+        const parsedAuth = parseConnectAuthority(req.url ?? '');
+        if (!parsedAuth) {
+          if (!clientSocket.destroyed && clientSocket.writable) {
+            clientSocket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid CONNECT authority\r\n');
+          }
+          clientSocket.destroy();
+          return;
+        }
+        const { host, port } = parsedAuth;
 
         const verdict = await this.checkAndAuthorize(host, port);
         if (!verdict.allowed) {

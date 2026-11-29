@@ -99,7 +99,7 @@ const HOST_WSL_CONFIG_RE = /(?:^|[\\/])(?:\.wslconfig|etc[\\/]wsl\.conf|etc[\\/]
  * host-side WSL escape & physical USBIP checks (never PowerShell syntax linting!).
  */
 export function evaluateHostPosixBashOnWindows(command        )                  {
-  const base = evaluateBashCommand(command, { workspaceRoot: '/host-workspace' });
+  const base = evaluateBashCommand(command, { workspaceRoot: '/host-workspace', mode: 'host-posix' });
   const targets = extractBashNonProseTargets(command);
 
   const reasons = [...base.reasons];
@@ -255,8 +255,43 @@ function stripQuotedTextForStructureCheck(cmd        )         {
   return out;
 }
 
+function hasDoubleQuotedDynamicExpansion(cmd        )          {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i] ;
+    if (!inDouble && ch === "'") {
+      if (inSingle && cmd[i + 1] === "'") {
+        i++;
+        continue;
+      }
+      inSingle = !inSingle;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      if (inDouble && cmd[i + 1] === '"') {
+        i++;
+        continue;
+      }
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '`' && i + 1 < cmd.length) {
+        i++;
+        continue;
+      }
+      if (ch === '$' && cmd[i + 1] === '(') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function hasUnsafeBootstrapStructure(cleanCmd        )          {
   if (splitCompoundWindowsCommands(cleanCmd).length !== 1) return true;
+  if (hasDoubleQuotedDynamicExpansion(cleanCmd)) return true;
   const unquoted = stripQuotedTextForStructureCheck(cleanCmd)
     .trimStart()
     .replace(/^(?:&|\.)\s+/, '');
@@ -352,19 +387,36 @@ export function evaluateBootstrapCommandGate(
     suggestedPrefix: requiresSessionRuleBlocked ? undefined : baseVerdict.suggestedPrefix,
   });
 
-  if (!hasAnyExecHead && baseVerdict.unwrappedCommands.length > 0 && !mentionsUninstallPs1) {
+  if (!hasAnyExecHead && baseVerdict.unwrappedCommands.length > 0 && baseVerdict.decision !== 'deny' && !hasUnsafeBootstrapStructure(cleanCmd)) {
     return { verdict: baseVerdict, bootstrapAction: 'none' };
   }
 
   const lowerTokens = tokens.map((t) => t.toLowerCase());
-  const hasPsDryRun = lowerTokens.some((t) => /^-dryrun(?::\$?true)?$/.test(t));
-  const hasPosixDryRun = lowerTokens.includes('--dry-run');
+  const VALUE_TAKING_OPTIONS = new Set([
+    '-file', '-f', '-executionpolicy', '-ep', '-ex', '-workingdirectory', '-wd',
+    '-windowstyle', '-w', '-inputformat', '-if', '-outputformat', '-of',
+    '-configurationname', '-config', '-settingsfile', '-custompipename',
+    '-distro', '--distro', '-d', '--distribution', '-profile', '--profile',
+    '-mirror', '--mirror', '-proxy', '--proxy', '-u', '--user', '--cd',
+    '-step', '--step', '-node', '--node', '-username', '--username',
+    '-workspaceroot', '--workspace-root', '-configdir', '-backupdir',
+  ]);
+  const standaloneLowerFlags           = [];
+  for (let i = 0; i < lowerTokens.length; i++) {
+    const tok = lowerTokens[i] ;
+    standaloneLowerFlags.push(tok);
+    if (VALUE_TAKING_OPTIONS.has(tok) && !tok.includes(':') && !tok.includes('=') && i + 1 < lowerTokens.length) {
+      i++;
+    }
+  }
+  const hasPsDryRun = standaloneLowerFlags.some((t) => /^-dryrun(?::\$?true)?$/.test(t));
+  const hasPosixDryRun = standaloneLowerFlags.includes('--dry-run');
   const isDryRun = hasPsDryRun || hasPosixDryRun;
 
   // 1. 卸载与危险还原脚本硬门禁
   const isProvisionDestructiveAction =
     mentionsProvisionSh &&
-    lowerTokens.some((t) =>
+    standaloneLowerFlags.some((t) =>
       t === '--uninstall' ||
       t === '--purge-toolchains' ||
       t === '--restore-configs' ||
@@ -372,11 +424,12 @@ export function evaluateBootstrapCommandGate(
     );
   const isInstallScriptDestructiveAction =
     mentionsInstallPs1 &&
-    lowerTokens.some((t) =>
+    standaloneLowerFlags.some((t) =>
       t === '-restorewslconfig' ||
       t === '-unregisterplugindistro' ||
       t === '-purgetoolchains' ||
-      t === '-registerdshplugin',
+      t === '-registerdshplugin' ||
+      /^-(?:restore|unregister|purge|register)/.test(t),
     );
 
   if (mentionsUninstallPs1 || isProvisionDestructiveAction || isInstallScriptDestructiveAction) {
@@ -527,13 +580,6 @@ export function evaluateBootstrapCommandGate(
       };
     }
 
-    const hasAlwaysForbiddenWslFlag =
-      lowerTokens.some((t) => ['--shutdown', '--unregister', '--import', '--mount', '--set-default', '--user=root'].includes(t)) ||
-      /(?:^|\s)(?:-u|--user)\s+root(?:\s|$)/i.test(cleanCmd);
-    if (hasAlwaysForbiddenWslFlag) {
-      return { verdict: baseVerdict, bootstrapAction: 'none' };
-    }
-
     const explicitDistro = extractTargetDistroFromTokens(tokens);
     if (
       bootstrap.targetDistro &&
@@ -549,6 +595,87 @@ export function evaluateBootstrapCommandGate(
         ),
         bootstrapAction: 'none',
       };
+    }
+
+    const isSanctionedDoctorStep4 = (() => {
+      if (!bootstrap.previewedDryRun) return false;
+      if (headBase !== 'wsl' && headBase !== 'wsl.exe') return false;
+      let idx = 0;
+      if (lowerTokens[0] === '&' || lowerTokens[0] === '.') idx++;
+      if (idx < lowerTokens.length && /^(?:.*[/\\])?(?:wsl|wsl\.exe)$/i.test(lowerTokens[idx] )) idx++;
+      let sawExecSh = false;
+      let scriptPayload                    ;
+      for (; idx < tokens.length; idx++) {
+        const rawTok = tokens[idx] ;
+        const lowTok = rawTok.toLowerCase();
+        if (lowTok === '-d' || lowTok === '--distribution') {
+          if (idx + 1 >= tokens.length || tokens[idx + 1] .startsWith('-')) return false;
+          idx++;
+          continue;
+        }
+        if (/^(?:-d|--distribution)[:=].+$/i.test(rawTok)) continue;
+        if (lowTok === '--cd') {
+          if (idx + 1 >= tokens.length || tokens[idx + 1] !== '/') return false;
+          idx++;
+          continue;
+        }
+        if (lowTok === '--cd=/') continue;
+        if (lowTok === '-e' || lowTok === '--exec') {
+          if (idx + 1 >= tokens.length || tokens[idx + 1] !== '/bin/sh') return false;
+          sawExecSh = true;
+          idx++;
+          continue;
+        }
+        if (lowTok === '-c') {
+          if (idx + 1 >= tokens.length) return false;
+          scriptPayload = tokens[idx + 1] .replace(/^'(.*)'$/s, '$1');
+          idx++;
+          continue;
+        }
+        return false;
+      }
+      if (!sawExecSh || !scriptPayload) return false;
+      return /^cd && exec \/bin\/sh (?:\$HOME\/)?\.local\/share\/dsh-wsl-sandbox\/runner\/run-doctor\.sh(?:\s+(?:--strict-wsl2|--json|--profile\s+(?:core|standard|universal)))*$/.test(
+        scriptPayload.trim(),
+      );
+    })();
+
+    if (isSanctionedDoctorStep4) {
+      return {
+        verdict: makeVerdict(
+          'ask',
+          'elevated',
+          '受控初始化【步骤 4/4 内核体检】：运行 dsh-wsl-doctor 只读验收当前 WSL 2 沙箱环境（需人工单次审批）。',
+          true,
+        ),
+        bootstrapAction: 'probe',
+        detectedDistro: explicitDistro ?? bootstrap.targetDistro,
+      };
+    }
+
+    const hasAlwaysForbiddenWslFlag =
+      lowerTokens.some((t) =>
+        [
+          '--shutdown',
+          '--unregister',
+          '--import',
+          '--import-in-place',
+          '--mount',
+          '--unmount',
+          '--set-default',
+          '-s',
+          '--set-default-version',
+          '--export',
+          '--manage',
+          '-e',
+          '--exec',
+          '--system',
+          '--user=root',
+        ].includes(t) || /^--(?:user|u)=root$/i.test(t),
+      ) ||
+      /(?:^|\s)(?:-u|--user)\s+root(?:\s|$)/i.test(cleanCmd);
+    if (hasAlwaysForbiddenWslFlag) {
+      return { verdict: baseVerdict, bootstrapAction: 'none' };
     }
 
     const isTerminate = lowerTokens.includes('--terminate') || lowerTokens.includes('-t');
@@ -601,6 +728,47 @@ export function evaluateBootstrapCommandGate(
         bootstrapAction: 'install',
         detectedDistro: explicitDistro ?? bootstrap.targetDistro,
       };
+    }
+
+    if (baseVerdict.decision === 'deny') {
+      return { verdict: baseVerdict, bootstrapAction: 'none' };
+    }
+
+    const isReadonlyWslProbe = (() => {
+      if (headBase !== 'wsl' && headBase !== 'wsl.exe') return false;
+      const READONLY_WSL_FLAGS = new Set([
+        '-l', '--list', '-v', '--verbose', '-q', '--quiet',
+        '--all', '--running', '--online', '-o', '--status', '--version',
+      ]);
+      const DISCOVERY_HEAD_FLAGS = new Set(['-l', '--list', '--status', '--version']);
+      let idx = 0;
+      if (lowerTokens[0] === '&' || lowerTokens[0] === '.') idx++;
+      if (idx < lowerTokens.length && /^(?:.*[/\\])?(?:wsl|wsl\.exe)$/i.test(lowerTokens[idx] )) idx++;
+      let sawDiscovery = false;
+      for (; idx < lowerTokens.length; idx++) {
+        const tok = lowerTokens[idx] ;
+        if (tok === '-d' || tok === '--distribution') {
+          if (idx + 1 >= lowerTokens.length || !lowerTokens[idx + 1] || lowerTokens[idx + 1] .startsWith('-')) {
+            return false;
+          }
+          idx++;
+          continue;
+        }
+        if (/^(?:-d|--distribution)[:=].+$/.test(tok)) {
+          continue;
+        }
+        if (!READONLY_WSL_FLAGS.has(tok)) {
+          return false;
+        }
+        if (DISCOVERY_HEAD_FLAGS.has(tok)) {
+          sawDiscovery = true;
+        }
+      }
+      return sawDiscovery;
+    })();
+
+    if (!isReadonlyWslProbe) {
+      return { verdict: baseVerdict, bootstrapAction: 'none' };
     }
 
     return {
@@ -677,6 +845,7 @@ function createHostFallbackBinding(cfg                  )                 {
                                                                                               
                                                            
                                                                   
+                                                 
                                                    
                                           
                                                                        
@@ -706,6 +875,7 @@ export function registerHostPwshGuardHook(
 )                           {
   const disposers                    = [];
   let cachedFallbackBinding                            ;
+  const pendingPreviewCallIds = new Set        ();
 
   const getHostBindingOrFallback = async ()                          => {
     try {
@@ -859,14 +1029,29 @@ export function registerHostPwshGuardHook(
           ticket.assertCurrent();
           ticket.consume();
           const out = await passThrough();
-          if (gated?.bootstrapAction === 'preview') {
-            options.onBootstrapPreviewExecuted?.(gated.detectedDistro);
-          } else if (gated?.bootstrapAction === 'install') {
-            options.onBootstrapInstallExecuted?.();
+          const outKind =
+            out && typeof out === 'object' && 'kind' in out ? (out                      ).kind : undefined;
+          const blockedOrCancelled = outKind === 'deny' || outKind === 'cancel';
+          if (!blockedOrCancelled) {
+            if (gated?.bootstrapAction === 'preview') {
+              if (payload.callId) {
+                pendingPreviewCallIds.add(payload.callId);
+                if (pendingPreviewCallIds.size > 200) {
+                  const oldest = pendingPreviewCallIds.values().next().value;
+                  if (oldest) pendingPreviewCallIds.delete(oldest);
+                }
+              }
+              options.onBootstrapPreviewExecuted?.(gated.detectedDistro);
+            } else if (gated?.bootstrapAction === 'install') {
+              options.onBootstrapInstallExecuted?.();
+            }
           }
           return out;
         } catch (err) {
           if (isRealDshExec && isSandboxError(err)) {
+            if (err.code === 'REVIEW_CANCELLED' || err.code === 'CANCELLED') {
+              return { kind: 'cancel' }                             ;
+            }
             return {
               kind: 'deny',
               reason: err.message,
@@ -879,6 +1064,37 @@ export function registerHostPwshGuardHook(
     );
   if (typeof wfDispose === 'function') {
     disposers.push(() => void wfDispose());
+  }
+
+  const postWfDispose =
+    typeof ctx.on === 'function'
+      ? ctx.on 
+           
+                                     
+                                     
+                                       
+                                                                                         
+            
+                 
+         ('tools/post-execute', async (exec, next) => {
+          const callId = typeof exec?.callId === 'string' ? exec.callId : undefined;
+          if (callId && pendingPreviewCallIds.has(callId)) {
+            pendingPreviewCallIds.delete(callId);
+            const failed = Boolean(
+              exec?.error ||
+                exec?.isError ||
+                exec?.result?.isError ||
+                (typeof exec?.result?.exitCode === 'number' && exec.result.exitCode !== 0),
+            );
+            if (failed) {
+              options.onBootstrapPreviewFailed?.();
+            }
+          }
+          return typeof next === 'function' ? next() : undefined;
+        })
+      : undefined;
+  if (typeof postWfDispose === 'function') {
+    disposers.push(() => void postWfDispose());
   }
 
   if (disposers.length === 0) return undefined;

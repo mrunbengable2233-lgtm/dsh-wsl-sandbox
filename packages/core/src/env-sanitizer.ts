@@ -35,25 +35,40 @@ export const STRIPPED_ENV_VARS = new Set<string>([
   'PYTHONSTARTUP',
   'PYTHONPATH',
   'PYTHONHOME',
+  'PIP_CONFIG_FILE',
   'GIT_SSH_COMMAND',
   'GIT_SSH',
   'GIT_EXEC_PATH',
+  'GIT_CONFIG',
   'GIT_CONFIG_PARAMETERS',
   'GIT_CONFIG_COUNT',
   'GIT_DIR',
   'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
   'GIT_TEMPLATE_DIR',
   'GIT_CONFIG_GLOBAL',
   'GIT_EXTERNAL_DIFF',
   'GIT_ASKPASS',
+  'GIT_SEQUENCE_EDITOR',
+  'GIT_EDITOR',
   'SSH_ASKPASS',
   'SSL_CERT_FILE',
   'SSL_CERT_DIR',
   'REQUESTS_CA_BUNDLE',
   'CURL_CA_BUNDLE',
   'NPM_CONFIG_SCRIPT_SHELL',
+  'NPM_CONFIG_CAFILE',
+  'NPM_CONFIG_USERCONFIG',
   'PERL5OPT',
   'PERL5LIB',
+  'PERL5DB',
+  'PERLLIB',
+  'IFS',
+  'PS4',
+  'BASH_XTRACEFD',
   'RUBYOPT',
   'RUBYLIB',
   'JAVA_TOOL_OPTIONS',
@@ -123,7 +138,7 @@ export function sanitizeSandboxEnv(options: SanitizeEnvOptions): Record<string, 
   const fallbackPath = buildDefaultSandboxPath(options.homeDir);
 
   const safePath = options.pathEntries && options.pathEntries.length > 0
-    ? options.pathEntries.filter((p) => p.startsWith('/') && !p.startsWith('/mnt/')).join(':')
+    ? options.pathEntries.filter((p) => p.startsWith('/') && p !== '/mnt' && !p.startsWith('/mnt/')).join(':')
     : fallbackPath;
 
   const cacheBase = options.cacheRootDir || '/tmp/.dsh-cache';
@@ -144,7 +159,8 @@ export function sanitizeSandboxEnv(options: SanitizeEnvOptions): Record<string, 
   out.LANG = 'C.UTF-8';
   out.LC_ALL = 'C.UTF-8';
   out.TERM = 'xterm-256color';
-  out.TZ = options.baseEnv?.TZ || 'UTC';
+  const rawTz = options.baseEnv?.TZ;
+  out.TZ = rawTz && !/[\0\r\n]/.test(rawTz) ? rawTz : 'UTC';
   out.UV_NO_PROGRESS = '1';
   out.COREPACK_ENABLE_DOWNLOAD_PROMPT = '0';
 

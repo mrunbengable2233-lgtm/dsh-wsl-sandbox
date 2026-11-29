@@ -23,7 +23,6 @@ export const DANGEROUS_FILES = [
 export const DANGEROUS_DIRECTORIES = [
   '.git/hooks',
   '.git/config',
-  '.git/HEAD',
   '.vscode',
   '.idea',
   '.claude/commands',
@@ -36,6 +35,8 @@ export const DANGEROUS_DIRECTORIES = [
   '.gemini',
   '.dsh',
 ] as const;
+
+const GIT_SUBMODULE_PROTECTED_RE = /(?:^|\/)\.git\/modules\/[^/]+\/(?:hooks|config)(?:\/|$)/;
 
 export const ENV_SCAN_SKIP_DIRS = new Set([
   '.git',
@@ -58,8 +59,9 @@ const ENV_ALLOWLIST_SUFFIXES = new Set([
 ]);
 
 export function isEnvSecretFilename(basename: string): boolean {
-  if (ENV_ALLOWLIST_SUFFIXES.has(basename)) return false;
-  return basename === '.env' || basename.startsWith('.env.');
+  const lower = basename.toLowerCase();
+  if (ENV_ALLOWLIST_SUFFIXES.has(lower)) return false;
+  return lower === '.env' || lower.startsWith('.env.');
 }
 
 export function isProtectedWorkspaceWrite(
@@ -87,13 +89,26 @@ export function isProtectedWorkspaceWrite(
   }
 
   for (const dirOrMeta of DANGEROUS_DIRECTORIES) {
-    if (rel === dirOrMeta || rel.startsWith(dirOrMeta + '/')) {
+    if (
+      rel === dirOrMeta ||
+      rel.startsWith(dirOrMeta + '/') ||
+      rel.endsWith('/' + dirOrMeta) ||
+      rel.includes('/' + dirOrMeta + '/')
+    ) {
       return {
         blocked: true,
         reason: `Protected metadata/config path cannot be modified inside sandbox: ${dirOrMeta}`,
         matchedRule: dirOrMeta,
       };
     }
+  }
+
+  if (GIT_SUBMODULE_PROTECTED_RE.test(rel)) {
+    return {
+      blocked: true,
+      reason: 'Protected git submodule hooks/config cannot be modified inside sandbox',
+      matchedRule: '.git/modules/*',
+    };
   }
 
   return { blocked: false };
